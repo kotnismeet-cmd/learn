@@ -2,7 +2,7 @@
 LearnIt - an adaptive learning app (Duolingo-style lessons + quizzes + tutor chatbot).
 
 Knowledge comes from:
-  1. The web      (Claude web search tool + Wikipedia)
+  1. The web          (Gemini Google Search grounding + Wikipedia)
   2. Your uploads (PDF, DOCX, TXT, MD, CSV) and pasted URLs
 Everything is chunked and retrieved (BM25) so lessons, quizzes and chat stay grounded.
 """
@@ -19,7 +19,8 @@ import uuid
 from urllib.parse import urljoin, urlparse
 from collections import Counter
 
-import anthropic
+from google import genai
+from google.genai import types
 import requests
 from bs4 import BeautifulSoup
 from flask import Flask, g, jsonify, request, send_from_directory
@@ -31,12 +32,13 @@ try:
 except ImportError:
     pass
 
-MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
+MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 DB_PATH = os.getenv("DB_PATH", "learnit.db")
-client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY
+client = genai.Client()  # automatically reads GEMINI_API_KEY
 app = Flask(__name__, static_folder="static", static_url_path="")
 app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)  # correct IP/https behind a host like Render
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+
 
 # ----------------------------------------------------------------------------- DB
 SCHEMA = """
@@ -142,33 +144,76 @@ def too_many():
     return jsonify(error="You've reached today's limit for this. Please come back tomorrow."), 429
 
 
-# ----------------------------------------------------------------------------- Claude helpers
-def ask(system, user=None, messages=None, max_tokens=4000, web=False):
-    """Call Claude. Returns (text, [(title, url), ...]) - urls only when web search was used."""
-    kwargs = dict(model=MODEL, max_tokens=max_tokens, system=system,
-                  messages=messages or [{"role": "user", "content": user}])
+# ----------------------------------------------------------------------------- 
+import json
+from google import genai
+from google.genai import types
+
+# Initialize client (automatically uses GEMINI_API_KEY env variable)
+client = genai.Client()
+MODEL = "gemini-3.8-flash"  # Or "gemini-4-hydrogen" / "gemini-3.1-pro-preview"
+
+
+# ------------------------------------------------------------------ Gemini helpers
+def ask(system, user=None, messages=None, max_tokens=4000, web=False, json_mode=False):
+    """Call Gemini. Returns (text, [(title, url), ...]) - urls only when web search was used."""
+    # Map Anthropic-style messages (role: "assistant" -> "model")
+    if messages:
+        contents = [
+            types.Content(
+                role="model" if m["role"] == "assistant" else "user",
+                parts=[types.Part.from_text(text=m["content"])],
+            )
+            for m in messages
+        ]
+    else:
+        contents = user
+
+    config_args = dict(
+        system_instruction=system,
+        max_output_tokens=max_tokens,
+    )
+
     if web:
-        kwargs["tools"] = [{"type": "web_search_20250305", "name": "web_search", "max_uses": 6}]
-    resp = client.messages.create(**kwargs)
-    text, cites = "", []
-    for block in resp.content:
-        if block.type == "text":
-            text += block.text
-            for c in getattr(block, "citations", None) or []:
-                url = getattr(c, "url", None)
-                if url and url not in [u for _, u in cites]:
-                    cites.append((getattr(c, "title", None) or url, url))
+        config_args["tools"] = [{"google_search": {}}]
+
+    if json_mode:
+        config_args["response_mime_type"] = "application/json"
+
+    resp = client.models.generate_content(
+        model=MODEL,
+        contents=contents,
+        config=types.GenerateContentConfig(**config_args),
+    )
+
+    text = resp.text or ""
+    cites = []
+
+    # Extract grounding URLs and titles when web search is enabled
+    candidates = getattr(resp, "candidates", None) or []
+    if candidates:
+        meta = getattr(candidates[0], "grounding_metadata", None)
+        for chunk in getattr(meta, "grounding_chunks", None) or []:
+            web_info = getattr(chunk, "web", None)
+            url = getattr(web_info, "uri", None)
+            if url and url not in [u for _, u in cites]:
+                cites.append((getattr(web_info, "title", None) or url, url))
+
     return text.strip(), cites
 
 
 def ask_json(system, user, max_tokens=6000):
-    text, _ = ask(system + "\nRespond with ONE valid JSON object only. No markdown fences, no commentary.",
-                  user, max_tokens=max_tokens)
+    text, _ = ask(
+        system + "\nRespond with ONE valid JSON object only. No markdown fences, no commentary.",
+        user,
+        max_tokens=max_tokens,
+        json_mode=True,
+    )
     s, e = text.find("{"), text.rfind("}")
     if s == -1 or e == -1:
         raise ValueError("Model did not return JSON")
-    return json.loads(text[s:e + 1])
-
+    return json.loads(text[s : e + 1])
+                  
 # ----------------------------------------------------------------------------- ingestion
 def chunk_text(text, size=900):
     paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
@@ -597,6 +642,6 @@ def chat(cid):
 
 
 if __name__ == "__main__":
-    if not os.getenv("ANTHROPIC_API_KEY"):
-        print("Set ANTHROPIC_API_KEY first (see .env.example).")
+    if not os.getenv("GEMINI_API_KEY"):
+        print("Set GEMINI_API_KEY first (see .env.example).")
     app.run(host=os.getenv("HOST", "127.0.0.1"), port=int(os.getenv("PORT", 5000)), debug=False)

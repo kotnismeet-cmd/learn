@@ -318,22 +318,39 @@ function renderMastery() {
 
 function renderSources() {
   const S = course.sources;
+  const doneCount = course.outline.units.reduce((n, u) => n + u.lessons.filter(l => l.done).length, 0);
   $("#tabBody").innerHTML = `
     <div class="card"><h3>Add more material</h3>
       <input type="file" id="sFiles" multiple accept=".pdf,.docx,.pptx,.txt,.md,.csv">
       <textarea id="sUrls" rows="2" placeholder="URLs, one per line"></textarea>
       <input type="text" id="sResearch" placeholder="Research the web for… (e.g. 'common exam questions')">
+      <label style="font-weight:600;text-transform:none;letter-spacing:0"><input type="checkbox" id="sRebuild" ${doneCount === 0 ? "checked" : ""}> Update course units &amp; lessons with this new material${doneCount > 0 ? " (resets lesson progress)" : ""}</label>
       <p><button class="btn blue" id="sAdd">Add</button></p>
-      <p class="small">New material is used for lessons you haven't opened yet, quizzes and chat.</p></div>
+      <p class="small">When ticked, LearnIt rebuilds your Learn path using all sources (including what you just added). Otherwise, uncompleted lessons, quizzes and chat will use the new material.</p></div>
     <div class="card"><h3>${S.length} sources</h3>
     ${S.map(s => `<div class="src"><span class="tag">${esc(s.kind)}</span>${s.url ? `<a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.title)}</a>` : esc(s.title)}</div>`).join("")}</div>`;
   $("#sAdd").onclick = async e => {
     const fd = new FormData();
     [...$("#sFiles").files].forEach(f => fd.append("files", f));
-    fd.set("urls", $("#sUrls").value); fd.set("research", $("#sResearch").value);
-    e.target.disabled = true; e.target.innerHTML = '<span class="spin"></span>Adding…';
-    try { const r = await api(`/courses/${course.id}/sources`, { method: "POST", body: fd }); alert(r.added + " source(s) added."); showCourse(course.id); }
-    catch (err) { alert(err.message); showCourse(course.id); }
+    fd.set("urls", $("#sUrls").value);
+    fd.set("research", $("#sResearch").value);
+    const rebuild = $("#sRebuild").checked;
+    fd.set("rebuild", rebuild ? "true" : "false");
+    e.target.disabled = true;
+    e.target.innerHTML = rebuild ? '<span class="spin"></span>Adding &amp; updating course path…' : '<span class="spin"></span>Adding…';
+    try {
+      const r = await api(`/courses/${course.id}/sources`, { method: "POST", body: fd });
+      if (r.rebuilt) {
+        alert(r.added + " source(s) added and course path updated.");
+        tab = "path";
+      } else {
+        alert(r.added + " source(s) added.");
+      }
+      showCourse(course.id);
+    } catch (err) {
+      alert(err.message);
+      showCourse(course.id);
+    }
   };
 }
 

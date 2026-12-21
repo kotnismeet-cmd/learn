@@ -13,6 +13,25 @@ async function api(path, opts = {}) {
 }
 const post = (p, body) => api(p, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
 
+function uploadWithProgress(path, formData, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api" + path);
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable && onProgress) onProgress(e.loaded, e.total);
+    };
+    xhr.upload.onload = () => { if (onProgress) onProgress(1, 1, true); };
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText || "{}"); } catch {}
+      if (xhr.status >= 200 && xhr.status < 300 && !data.error) resolve(data);
+      else reject(new Error(data.error || "Request failed (" + xhr.status + ")"));
+    };
+    xhr.onerror = () => reject(new Error("Network error while uploading. Please try again."));
+    xhr.send(formData);
+  });
+}
+
 let course = null;        // currently opened course (full payload)
 let chatHistory = [];
 
@@ -69,11 +88,14 @@ async function showHome() {
         <input type="text" name="goal" placeholder="e.g. pass my exam in 2 weeks">
         <label>Your study material (PDF, DOCX, PPTX, TXT, MD)</label>
         <input type="file" name="files" multiple accept=".pdf,.docx,.pptx,.txt,.md,.csv">
+        <div class="small" id="fileInfo"></div>
         <label>Web pages to include (one URL per line)</label>
         <textarea name="urls" rows="2" placeholder="https://…"></textarea>
         <label style="font-weight:600"><input type="checkbox" name="web" checked> Also research the internet for this topic</label>
+        <div class="small" id="webHint"></div>
         <p class="small">Lessons are built only from the material gathered here, so what you upload shapes what you learn. Your text is sent to Gemini to build the course. See the <a href="/privacy" target="_blank">Privacy Policy</a>.</p>
         <button class="btn" id="goBtn">Create course</button>
+        <div id="buildProg" class="prog-box hidden" aria-live="polite"></div>
       </form>
     </div>
     <h2>Your courses</h2>
@@ -90,15 +112,115 @@ async function showHome() {
     if (!b.dataset.arm) { b.dataset.arm = 1; b.textContent = "Click again to delete everything"; b.classList.add("red"); setTimeout(() => { if (b.isConnected) { delete b.dataset.arm; b.textContent = "Delete all my data"; b.classList.remove("red"); } }, 4000); return; }
     try { await api("/me", { method: "DELETE" }); location.hash = ""; location.reload(); } catch (err) { alert(err.message); }
   };
-  $("#newForm").onsubmit = async e => {
+  const form = $("#newForm");
+  let webTouched = false;
+  form.web.addEventListener("change", () => {
+    webTouched = true;
+    $("#webHint").textContent = "";
+  });
+  form.files.addEventListener("change", () => {
+    const list = [...form.files.files];
+    if (list.length) {
+      const mb = (list.reduce((s, f) => s + f.size, 0) / (1024 * 1024)).toFixed(1);
+      $("#fileInfo").textContent = `${list.length} file${list.length > 1 ? "s" : ""} selected (${mb} MB)`;
+      if (!webTouched) {
+        form.web.checked = false;
+        $("#webHint").textContent = "Unchecked automatically for faster course creation from your files — tick if you also want web research.";
+      }
+    } else {
+      $("#fileInfo").textContent = "";
+      if (!webTouched) {
+        form.web.checked = true;
+        $("#webHint").textContent = "";
+      }
+    }
+  });
+
+  form.onsubmit = async e => {
     e.preventDefault();
-    const fd = new FormData(e.target);
-    fd.set("web", e.target.web.checked ? "true" : "false");
-    if (!fd.get("topic").trim() && ![...e.target.files.files].length) return alert("Enter a topic or upload a file.");
-    $("#goBtn").disabled = true;
-    $("#goBtn").innerHTML = '<span class="spin"></span>Researching &amp; building (≈1 min)…';
-    try { const r = await api("/courses", { method: "POST", body: fd }); location.hash = "#/course/" + r.id; }
-    catch (err) { alert(err.message); showHome(); }
+    const picked = [...form.files.files];
+    const urlCount = form.urls.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean).length;
+    const useWeb = form.web.checked;
+    const fd = new FormData(form);
+    fd.set("web", useWeb ? "true" : "false");
+    if (!fd.get("topic").trim() && !picked.length) return alert("Enter a topic or upload a file.");
+
+    const steps = [];
+    if (picked.length) {
+      steps.push({ id: "upload", label: `Uploading ${picked.length} file${picked.length > 1 ? "s" : ""}`, detail: "Sending files to server…" });
+      steps.push({ id: "scan", label: `Scanning & indexing ${picked.length} file${picked.length > 1 ? "s" : ""} in parallel`, detail: "Extracting text and indexing searchable chunks…", estMs: Math.min(6000, 900 + picked.length * 600) });
+    }
+    if (urlCount) {
+      steps.push({ id: "urls", label: `Fetching ${urlCount} web page${urlCount > 1 ? "s" : ""}`, detail: "Downloading and cleaning page text in parallel…", estMs: 1800 + urlCount * 400 });
+    }
+    if (useWeb) {
+      steps.push({ id: "web", label: "Researching topic online", detail: "Gathering year-appropriate notes in parallel…", estMs: 8000 });
+    }
+    steps.push({ id: "outline", label: "Building your course outline", detail: "Organizing units and bite-sized lessons with Gemini…" });
+
+    let active = 0, uploadPct = 0, stepTimer = null;
+    const startedAt = Date.now();
+    const prog = $("#buildProg");
+    const btn = $("#goBtn");
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spin"></span>Building course…';
+    prog.classList.remove("hidden");
+
+    const renderProg = (doneAll = false, fromCache = false) => {
+      const secs = Math.floor((Date.now() - startedAt) / 1000);
+      const elapsed = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
+      let pct = doneAll ? 100 : Math.round(((active + (steps[active]?.id === "upload" ? uploadPct / 100 : 0.45)) / steps.length) * 100);
+      if (!doneAll) pct = Math.min(95, Math.max(5, pct));
+      prog.innerHTML = `
+        <div class="row" style="justify-content:space-between;margin-bottom:8px">
+          <b>${doneAll ? (fromCache ? "Instant course ready!" : "Course ready!") : esc(steps[active].label)}</b>
+          <span class="small">${elapsed}</span>
+        </div>
+        <div class="bar"><i style="width:${pct}%"></i></div>
+        <div class="small" style="margin:8px 0 10px">${doneAll ? (fromCache ? "Loaded from shared cache — opening now…" : "Opening your course…") : esc(steps[active].detail)}</div>
+        <div class="prog-steps">${steps.map((st, i) => {
+          const state = doneAll || i < active ? "done" : i === active ? "now" : "wait";
+          const icon = state === "done" ? "✓" : state === "now" ? '<span class="spin" style="width:12px;height:12px;border-width:2px;margin:0"></span>' : "○";
+          return `<div class="pstep ${state}"><span class="picon">${icon}</span><span>${esc(st.label)}</span></div>`;
+        }).join("")}</div>`;
+    };
+
+    const scheduleAdvance = () => {
+      clearTimeout(stepTimer);
+      const cur = steps[active];
+      if (!cur || !cur.estMs || active >= steps.length - 1) return;
+      stepTimer = setTimeout(() => {
+        if (active < steps.length - 1) { active++; renderProg(); scheduleAdvance(); }
+      }, cur.estMs);
+    };
+
+    const clock = setInterval(() => renderProg(), 1000);
+    renderProg();
+    if (!picked.length) scheduleAdvance();
+
+    try {
+      const r = await uploadWithProgress("/courses", fd, (loaded, total, done) => {
+        if (!picked.length || steps[active]?.id !== "upload") return;
+        if (done) {
+          uploadPct = 100;
+          active = Math.min(active + 1, steps.length - 1);
+          renderProg();
+          scheduleAdvance();
+        } else if (total > 0) {
+          uploadPct = Math.round((loaded / total) * 100);
+          steps[0].detail = `Uploaded ${(loaded / (1024 * 1024)).toFixed(1)} / ${(total / (1024 * 1024)).toFixed(1)} MB (${uploadPct}%)`;
+          renderProg();
+        }
+      });
+      clearInterval(clock); clearTimeout(stepTimer);
+      renderProg(true, r.cached);
+      setTimeout(() => { location.hash = "#/course/" + r.id; }, r.cached ? 180 : 300);
+    } catch (err) {
+      clearInterval(clock); clearTimeout(stepTimer);
+      btn.disabled = false;
+      btn.textContent = "Create course";
+      prog.innerHTML = `<div class="small" style="color:var(--r);font-weight:700">${esc(err.message)}</div>`;
+    }
   };
   app.querySelectorAll(".course").forEach(el => el.onclick = e => { if (!e.target.classList.contains("del")) location.hash = "#/course/" + el.dataset.id; });
   app.querySelectorAll(".del").forEach(b => b.onclick = async e => {

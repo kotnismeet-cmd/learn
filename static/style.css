@@ -139,3 +139,9 @@ label{display:block;margin-top:14px;font:700 13px var(--body);letter-spacing:.02
 .danger{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:34px 0 0;padding-top:18px;border-top:1px solid var(--line)}
 .pfoot .small{color:inherit;opacity:.85}
 .pfoot .srcnote b,.teach .srcnote b{font:700 12px var(--body);color:var(--teal);letter-spacing:.02em}
+.prog-box{margin-top:16px;padding:14px 16px;border:1px solid var(--line);border-radius:14px;background:var(--card)}
+.prog-steps{display:flex;flex-direction:column;gap:6px}
+.pstep{display:flex;align-items:center;gap:9px;font-size:13px;color:var(--mut)}
+.pstep.now{color:var(--fg);font-weight:700}
+.pstep.done{color:var(--g)}
+.picon{width:16px;display:inline-flex;justify-content:center;align-items:center;font-weight:700}

@@ -2,22 +2,23 @@
 LearnIt - an adaptive learning app (Duolingo-style lessons + quizzes + tutor chatbot).
 
 Knowledge comes from:
-  1. The web          (Gemini Google Search grounding + Wikipedia)
-  2. Your uploads (PDF, DOCX, TXT, MD, CSV) and pasted URLs
-Everything is chunked and retrieved (BM25) so lessons, quizzes and chat stay grounded.
+  1. The web      (Gemini web search tool + Wikipedia / Simple Wikipedia)
+  2. Your uploads (PDF, DOCX, PPTX, TXT, MD, CSV) and pasted URLs
+Everything is chunked and retrieved via SQLite FTS5 (BM25) so lessons, quizzes and chat stay grounded.
 """
-import io
-import json
-import math
-import os
-import re
-import sqlite3
 import datetime
+import io
 import ipaddress
+import json
+import os
+import random
+import re
 import socket
+import sqlite3
+import threading
+import time
 import uuid
 from urllib.parse import urljoin, urlparse
-from collections import Counter
 
 from google import genai
 from google.genai import types
@@ -32,22 +33,42 @@ try:
 except ImportError:
     pass
 
-MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+FALLBACK_MODELS = [
+    m.strip()
+    for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-3.5-flash-lite,gemini-4-hydrogen").split(",")
+    if m.strip()
+]
 DB_PATH = os.getenv("DB_PATH", "learnit.db")
-client = genai.Client()  # automatically reads GEMINI_API_KEY
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", 50))
+MAX_FILES_PER_UPLOAD = int(os.getenv("MAX_FILES_PER_UPLOAD", 15))
+MAX_CHARS_PER_FILE = int(os.getenv("MAX_CHARS_PER_FILE", 250_000))  # ~120 pages of text
+
+# Limit simultaneous Gemini calls so bursts queue cleanly instead of tripping RPM limits
+AI_SEMAPHORE = threading.Semaphore(int(os.getenv("MAX_CONCURRENT_AI", 2)))
+
+client = genai.Client()  # reads GEMINI_API_KEY
 app = Flask(__name__, static_folder="static", static_url_path="")
-app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)  # correct IP/https behind a host like Render
+
+
+@app.errorhandler(413)
+def file_too_large(_):
+    return jsonify(error=f"Upload too large. Keep total files under {MAX_UPLOAD_MB} MB."), 413
 
 
 # ----------------------------------------------------------------------------- DB
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS courses(
-  id INTEGER PRIMARY KEY, topic TEXT, level TEXT, goal TEXT, outline TEXT, created TEXT);
+  id INTEGER PRIMARY KEY, topic TEXT, level TEXT, year TEXT DEFAULT 'adult',
+  goal TEXT, outline TEXT, created TEXT, owner TEXT);
 CREATE TABLE IF NOT EXISTS sources(
   id INTEGER PRIMARY KEY, course_id INT, kind TEXT, title TEXT, url TEXT);
 CREATE TABLE IF NOT EXISTS chunks(
   id INTEGER PRIMARY KEY, course_id INT, source_id INT, text TEXT);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+  text, course_id UNINDEXED, source_id UNINDEXED, tokenize='porter unicode61');
 CREATE TABLE IF NOT EXISTS lessons(
   course_id INT, unit INT, idx INT, content TEXT, completed INT DEFAULT 0, best INT DEFAULT 0,
   PRIMARY KEY(course_id, unit, idx));
@@ -65,7 +86,7 @@ CREATE TABLE IF NOT EXISTS usage(
 
 
 def q(sql, args=(), one=False, commit=False):
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
     cur = conn.execute(sql, args)
     rows = cur.fetchall()
@@ -79,12 +100,21 @@ def q(sql, args=(), one=False, commit=False):
 
 
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=15000")
     conn.executescript(SCHEMA)
-    try:
-        conn.execute("ALTER TABLE courses ADD COLUMN owner TEXT")
-    except sqlite3.OperationalError:
-        pass                                      # column already exists
+    for col in ("owner TEXT", "year TEXT DEFAULT 'adult'"):
+        try:
+            conn.execute(f"ALTER TABLE courses ADD COLUMN {col}")
+        except sqlite3.OperationalError:
+            pass  # column already exists
+    if conn.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()[0] == 0:
+        conn.execute(
+            "INSERT INTO chunks_fts(rowid, text, course_id, source_id) "
+            "SELECT id, text, course_id, source_id FROM chunks"
+        )
     conn.commit()
     conn.close()
 
@@ -110,7 +140,8 @@ def identify():
     g.new_uid = False
     if not re.fullmatch(r"[0-9a-f]{32}", g.uid):
         g.uid, g.new_uid = uuid.uuid4().hex, True
-    q("INSERT OR IGNORE INTO users(uid) VALUES (?)", (g.uid,), commit=True)
+    if g.new_uid or not q("SELECT 1 FROM users WHERE uid=?", (g.uid,), one=True):
+        q("INSERT OR IGNORE INTO users(uid) VALUES (?)", (g.uid,), commit=True)
     cid = (request.view_args or {}).get("cid")
     if cid is not None and not q("SELECT 1 FROM courses WHERE id=? AND owner=?", (cid, g.uid), one=True):
         return jsonify(error="not found"), 404
@@ -144,20 +175,99 @@ def too_many():
     return jsonify(error="You've reached today's limit for this. Please come back tomorrow."), 429
 
 
-# ----------------------------------------------------------------------------- 
-import json
-from google import genai
-from google.genai import types
+# ----------------------------------------------------------------------------- school year profiles
+LEVELS = {"beginner": "complete beginner", "intermediate": "intermediate", "advanced": "advanced"}
 
-# Initialize client (automatically uses GEMINI_API_KEY env variable)
-client = genai.Client()
-MODEL = "gemini-3.8-flash"  # Or "gemini-4-hydrogen" / "gemini-3.1-pro-preview"
+# key -> (display label, pedagogical depth/exclusion rules, use_simple_wikipedia, note_words, outline_size)
+YEARS = {
+    "grade_1_2": (
+        "Grades 1–2 / Years 2–3 (Ages 6–8)",
+        "Early primary school (ages 6–8). Use very simple everyday words, short sentences, and concrete real-world examples. "
+        "Teach only the most basic big picture. Do NOT use technical jargon, formulas, or complex sub-steps.",
+        True,
+        "600-900",
+        "3 units, 3 short lessons each",
+    ),
+    "grade_3_4": (
+        "Grades 3–4 / Years 4–5 (Ages 8–10)",
+        "Primary school (ages 8–10). Use clear, friendly language and relatable everyday examples. "
+        "Cover core ideas and basic vocabulary only. Avoid chemical formulas, advanced mechanisms, and middle/high-school jargon.",
+        True,
+        "800-1100",
+        "3-4 units, 3 lessons each",
+    ),
+    "grade_5": (
+        "Grade 5 / Year 6 (Ages 10–11)",
+        "5th grade / Year 6 (ages 10–11). Focus strictly on the big-picture process, main inputs/outputs, and basic age-appropriate vocabulary. "
+        "Do NOT include high-school or college biochemistry, chemical equations, microscopic sub-reactions, or heavy jargon.",
+        True,
+        "900-1300",
+        "3-4 units, 3-4 lessons each",
+    ),
+    "grade_6": (
+        "Grade 6 / Year 7 (Ages 11–12)",
+        "6th grade / Year 7 (ages 11–12). Explain core concepts clearly with introductory subject terms and simple cause-and-effect. "
+        "Avoid high-school formulas, detailed molecular pathways, or advanced proofs.",
+        True,
+        "1000-1500",
+        "4 units, 3-4 lessons each",
+    ),
+    "grade_7_8": (
+        "Grades 7–8 / Years 8–9 (Ages 12–14)",
+        "Middle school (ages 12–14). Use standard school vocabulary, clear cause-and-effect explanations, and basic word equations where standard. "
+        "Skip upper high-school or university-level sub-mechanisms and formal derivations.",
+        False,
+        "1200-1800",
+        "4-5 units, 3-4 lessons each",
+    ),
+    "grade_9_10": (
+        "Grades 9–10 / Years 10–11 (Ages 14–16)",
+        "Early high school / GCSE level (ages 14–16). Include standard mechanisms, balanced equations/terminology, and structured reasoning expected in high school. "
+        "Avoid university-only edge cases or research-level detail.",
+        False,
+        "1500-2200",
+        "4-5 units, 3-5 lessons each",
+    ),
+    "grade_11_12": (
+        "Grades 11–12 / Years 12–13 (Ages 16–18)",
+        "Upper high school / AP / A-level (ages 16–18). Provide thorough mechanisms, precise terminology, multi-step reasoning, and exam-level rigor.",
+        False,
+        "1800-2500",
+        "4-6 units, 3-5 lessons each",
+    ),
+    "university": (
+        "University / College",
+        "University / undergraduate level. Use formal academic terminology, detailed mechanisms, analytical rigor, and nuance.",
+        False,
+        "1800-2500",
+        "4-6 units, 3-5 lessons each",
+    ),
+    "adult": (
+        "Adult / Self-learner",
+        "General adult self-learner. Match depth to the chosen skill level (beginner/intermediate/advanced) with clear, practical explanations.",
+        False,
+        "1500-2500",
+        "4-6 units, 3-5 lessons each",
+    ),
+}
 
 
-# ------------------------------------------------------------------ Gemini helpers
-def ask(system, user=None, messages=None, max_tokens=4000, web=False, json_mode=False):
-    """Call Gemini. Returns (text, [(title, url), ...]) - urls only when web search was used."""
-    # Map Anthropic-style messages (role: "assistant" -> "model")
+def year_info(year):
+    return YEARS.get(year or "adult", YEARS["adult"])
+
+
+# ----------------------------------------------------------------------------- Gemini helpers
+def _is_transient(err):
+    msg = str(err).lower()
+    code = getattr(err, "code", None) or getattr(err, "status_code", None)
+    return code in (429, 500, 502, 503, 504) or any(
+        k in msg
+        for k in ("503", "429", "high demand", "surge", "overloaded", "unavailable", "resource_exhausted", "rate limit")
+    )
+
+
+def ask(system, user=None, messages=None, max_tokens=4000, web=False):
+    """Call Gemini with concurrency queueing, exponential backoff, and model fallback."""
     if messages:
         contents = [
             types.Content(
@@ -169,57 +279,58 @@ def ask(system, user=None, messages=None, max_tokens=4000, web=False, json_mode=
     else:
         contents = user
 
-    config_args = dict(
-        system_instruction=system,
-        max_output_tokens=max_tokens,
-    )
-
+    cfg = dict(system_instruction=system, max_output_tokens=max_tokens)
     if web:
-        config_args["tools"] = [{"google_search": {}}]
+        cfg["tools"] = [types.Tool(google_search=types.GoogleSearch())]
+    config = types.GenerateContentConfig(**cfg)
 
-    if json_mode:
-        config_args["response_mime_type"] = "application/json"
+    models_to_try = [MODEL] + [m for m in FALLBACK_MODELS if m != MODEL]
+    last_err = None
 
-    resp = client.models.generate_content(
-        model=MODEL,
-        contents=contents,
-        config=types.GenerateContentConfig(**config_args),
-    )
+    for model_name in models_to_try:
+        for attempt in range(3):
+            try:
+                with AI_SEMAPHORE:
+                    resp = client.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=config,
+                    )
+                text, cites = (resp.text or "").strip(), []
+                if resp.candidates:
+                    gm = getattr(resp.candidates[0], "grounding_metadata", None)
+                    for chunk in getattr(gm, "grounding_chunks", None) or []:
+                        w = getattr(chunk, "web", None)
+                        url = getattr(w, "uri", None)
+                        if url and url not in [u for _, u in cites]:
+                            cites.append((getattr(w, "title", None) or url, url))
+                return text, cites
+            except Exception as e:
+                last_err = e
+                if not _is_transient(e):
+                    raise
+                # Back off outside the semaphore so other users aren't blocked while waiting
+                time.sleep((2 ** attempt) + random.uniform(0.3, 1.2))
+        print(f"Model {model_name} busy ({last_err}); trying fallback...")
 
-    text = resp.text or ""
-    cites = []
-
-    # Extract grounding URLs and titles when web search is enabled
-    candidates = getattr(resp, "candidates", None) or []
-    if candidates:
-        meta = getattr(candidates[0], "grounding_metadata", None)
-        for chunk in getattr(meta, "grounding_chunks", None) or []:
-            web_info = getattr(chunk, "web", None)
-            url = getattr(web_info, "uri", None)
-            if url and url not in [u for _, u in cites]:
-                cites.append((getattr(web_info, "title", None) or url, url))
-
-    return text.strip(), cites
+    raise RuntimeError("The AI service is momentarily busy due to high demand. Please wait 15 seconds and try again.")
 
 
 def ask_json(system, user, max_tokens=6000):
-    text, _ = ask(
-        system + "\nRespond with ONE valid JSON object only. No markdown fences, no commentary.",
-        user,
-        max_tokens=max_tokens,
-        json_mode=True,
-    )
+    text, _ = ask(system + "\nRespond with ONE valid JSON object only. No markdown fences, no commentary.",
+                  user, max_tokens=max_tokens)
     s, e = text.find("{"), text.rfind("}")
     if s == -1 or e == -1:
         raise ValueError("Model did not return JSON")
-    return json.loads(text[s : e + 1])
-                  
+    return json.loads(text[s:e + 1])
+
+
 # ----------------------------------------------------------------------------- ingestion
 def chunk_text(text, size=900):
     paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
     chunks, buf = [], ""
     for p in paras:
-        while len(p) > size * 1.5:               # split very long paragraphs
+        while len(p) > size * 1.5:  # split very long paragraphs
             cut = p.rfind(". ", 0, size) + 1 or size
             chunks.append(p[:cut].strip())
             p = p[cut:].strip()
@@ -238,25 +349,77 @@ def add_source(course_id, kind, title, url, text):
         return None
     sid = q("INSERT INTO sources(course_id,kind,title,url) VALUES (?,?,?,?)",
             (course_id, kind, title, url), commit=True)
-    conn = sqlite3.connect(DB_PATH)
-    conn.executemany("INSERT INTO chunks(course_id,source_id,text) VALUES (?,?,?)",
-                     [(course_id, sid, c) for c in chunk_text(text)])
+    chunks = chunk_text(text)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    cur = conn.cursor()
+    for c in chunks:
+        cur.execute("INSERT INTO chunks(course_id,source_id,text) VALUES (?,?,?)", (course_id, sid, c))
+        cur.execute("INSERT INTO chunks_fts(rowid,text,course_id,source_id) VALUES (?,?,?,?)",
+                    (cur.lastrowid, c, course_id, sid))
     conn.commit()
     conn.close()
     return sid
 
 
-def extract_file(name, data):
+def _pptx_shape_texts(shapes):
+    """Yield text from text frames, tables, and grouped shapes in a PowerPoint slide."""
+    for shape in shapes:
+        if getattr(shape, "has_text_frame", False):
+            t = shape.text_frame.text.strip()
+            if t:
+                yield t
+        if getattr(shape, "has_table", False):
+            for row in shape.table.rows:
+                cells = [c.text.strip() for c in row.cells if c.text and c.text.strip()]
+                if cells:
+                    yield " | ".join(cells)
+        if hasattr(shape, "shapes"):
+            yield from _pptx_shape_texts(shape.shapes)
+
+
+def extract_file(name, stream):
+    if isinstance(stream, (bytes, bytearray)):
+        stream = io.BytesIO(stream)
     ext = name.lower().rsplit(".", 1)[-1] if "." in name else ""
     if ext == "pdf":
         from pypdf import PdfReader
-        reader = PdfReader(io.BytesIO(data))
-        return "\n\n".join((p.extract_text() or "") for p in reader.pages)
+        reader = PdfReader(stream)
+        parts, total = [], 0
+        for page in reader.pages:
+            txt = page.extract_text() or ""
+            parts.append(txt)
+            total += len(txt)
+            if total >= MAX_CHARS_PER_FILE:
+                break
+        return "\n\n".join(parts)[:MAX_CHARS_PER_FILE]
     if ext == "docx":
         import docx
-        d = docx.Document(io.BytesIO(data))
-        return "\n\n".join(p.text for p in d.paragraphs)
-    return data.decode("utf-8", errors="ignore")
+        d = docx.Document(stream)
+        parts, total = [], 0
+        for p in d.paragraphs:
+            parts.append(p.text)
+            total += len(p.text)
+            if total >= MAX_CHARS_PER_FILE:
+                break
+        return "\n\n".join(parts)[:MAX_CHARS_PER_FILE]
+    if ext == "pptx":
+        from pptx import Presentation
+        prs = Presentation(stream)
+        parts, total = [], 0
+        for i, slide in enumerate(prs.slides, 1):
+            slide_bits = list(_pptx_shape_texts(slide.shapes))
+            if getattr(slide, "has_notes_slide", False) and slide.notes_slide.notes_text_frame:
+                notes = slide.notes_slide.notes_text_frame.text.strip()
+                if notes:
+                    slide_bits.append("Notes: " + notes)
+            if slide_bits:
+                chunk = f"Slide {i}:\n" + "\n".join(slide_bits)
+                parts.append(chunk)
+                total += len(chunk)
+                if total >= MAX_CHARS_PER_FILE:
+                    break
+        return "\n\n".join(parts)[:MAX_CHARS_PER_FILE]
+    return stream.read(MAX_CHARS_PER_FILE * 2).decode("utf-8", errors="ignore")[:MAX_CHARS_PER_FILE]
 
 
 def _public_host(host):
@@ -281,104 +444,123 @@ def fetch_url(url):
         for t in soup(["script", "style", "nav", "footer", "header", "aside"]):
             t.decompose()
         title = soup.title.string.strip() if soup.title and soup.title.string else url
-        return title, soup.get_text("\n")
+        return title, soup.get_text("\n")[:MAX_CHARS_PER_FILE]
     raise ValueError("Too many redirects.")
 
 
-def wikipedia(topic):
+def _fetch_wiki(topic, lang="en"):
+    api = f"https://{lang}.wikipedia.org/w/api.php"
+    headers = {"User-Agent": "LearnIt/1.0"}
+    s = requests.get(api, params={"action": "query", "list": "search", "srsearch": topic,
+                                  "format": "json", "srlimit": 2}, headers=headers, timeout=15).json()
+    out = []
+    suffix = "Simple Wikipedia" if lang == "simple" else "Wikipedia"
+    for hit in s.get("query", {}).get("search", []):
+        r = requests.get(api, params={"action": "query", "prop": "extracts", "explaintext": 1,
+                                      "titles": hit["title"], "format": "json"}, headers=headers, timeout=15).json()
+        page = next(iter(r["query"]["pages"].values()))
+        extract = page.get("extract", "")[:30000]
+        if len(extract.strip()) >= 80:
+            out.append((f"{page['title']} ({suffix})",
+                        f"https://{lang}.wikipedia.org/wiki/" + page["title"].replace(" ", "_"),
+                        extract))
+    return out
+
+
+def wikipedia(topic, simple=False):
+    """Use Simple English Wikipedia for younger grades, falling back to standard Wikipedia if needed."""
     try:
-        api = "https://en.wikipedia.org/w/api.php"
-        s = requests.get(api, params={"action": "query", "list": "search", "srsearch": topic,
-                                      "format": "json", "srlimit": 2}, timeout=15).json()
-        out = []
-        for hit in s["query"]["search"]:
-            r = requests.get(api, params={"action": "query", "prop": "extracts", "explaintext": 1,
-                                          "titles": hit["title"], "format": "json"}, timeout=15).json()
-            page = next(iter(r["query"]["pages"].values()))
-            out.append((page["title"], "https://en.wikipedia.org/wiki/" + page["title"].replace(" ", "_"),
-                        page.get("extract", "")[:30000]))
-        return out
+        if simple:
+            hits = _fetch_wiki(topic, "simple")
+            if hits:
+                return hits
+        return _fetch_wiki(topic, "en")
     except Exception:
         return []
 
 
-def research_web(course_id, topic, level, goal):
-    """Gather study notes from the internet and store them as sources."""
+def research_web(course_id, topic, level, goal, year="adult"):
+    """Gather grade-appropriate study notes from the internet and store them as sources."""
+    year_label, year_guide, use_simple_wiki, word_range, _ = year_info(year)
     found = 0
-    for title, url, text in wikipedia(topic):
-        if add_source(course_id, "web", title + " (Wikipedia)", url, text):
+    for title, url, text in wikipedia(topic, simple=use_simple_wiki):
+        if add_source(course_id, "web", title, url, text):
             found += 1
     try:
         notes, cites = ask(
-            "You are a research assistant building thorough study notes from current web sources.",
-            f"Research the topic '{topic}' for a {level} learner (goal: {goal or 'general mastery'}). "
-            "Search the web and write detailed, factual study notes: key definitions, concepts, "
-            "how things work, worked examples, common misconceptions, important facts, figures and terms. "
-            "Use headings and short paragraphs. Aim for 1500-2500 words.",
+            "You are a research assistant building age-appropriate study notes from current web sources. "
+            "Strictly match the depth, scope, and vocabulary to the learner's school year — never include "
+            "advanced concepts or jargon that belong to higher grades.",
+            f"Research the topic '{topic}' for a learner in {year_label} ({LEVELS.get(level, level)} level; "
+            f"goal: {goal or 'general mastery'}).\n"
+            f"Depth & curriculum guidelines: {year_guide}\n\n"
+            f"Search the web specifically for {year_label}-level explanations and school curriculum coverage of '{topic}'. "
+            "Write clear, factual study notes covering only what someone in this year needs to know: "
+            "key definitions, core ideas, how things work at this level, simple worked examples, and common mistakes. "
+            f"Use headings and short paragraphs. Aim for {word_range} words.",
             max_tokens=5000, web=True)
         url = cites[0][1] if cites else None
-        if add_source(course_id, "web", f"Web research: {topic}", url, notes):
+        if add_source(course_id, "web", f"Web research: {topic} ({year_label})", url, notes):
             found += 1
         for t, u in cites[:8]:
             q("INSERT INTO sources(course_id,kind,title,url) VALUES (?,?,?,?)",
               (course_id, "cite", t, u), commit=True)
-    except Exception as e:                       # web search tool unavailable -> Wikipedia only
+    except Exception as e:
         print("web research skipped:", e)
     return found
 
-# ----------------------------------------------------------------------------- retrieval (BM25)
+
+# ----------------------------------------------------------------------------- retrieval (SQLite FTS5 BM25)
 STOP = set("the a an of and or to in is are was were be for on with as by at from that this it its into".split())
 
 
-def tok(s):
-    return [w for w in re.findall(r"[a-z0-9]+", s.lower()) if w not in STOP]
-
-
 def retrieve(course_id, query, k=6):
-    rows = q("SELECT c.id, c.text, s.title, s.id AS sid FROM chunks c JOIN sources s ON s.id=c.source_id "
-             "WHERE c.course_id=?", (course_id,))
+    terms = [w for w in re.findall(r"[a-z0-9]+", query.lower()) if w not in STOP][:12]
+    rows = []
+    if terms:
+        match_expr = " OR ".join(f'"{t}"' for t in terms)
+        rows = q(
+            "SELECT chunks_fts.text, s.title, s.id AS sid "
+            "FROM chunks_fts JOIN sources s ON s.id = chunks_fts.source_id "
+            "WHERE chunks_fts MATCH ? AND chunks_fts.course_id = ? "
+            "ORDER BY bm25(chunks_fts) LIMIT ?",
+            (match_expr, course_id, k),
+        )
     if not rows:
-        return []
-    docs = [tok(r["text"]) for r in rows]
-    N, avg = len(docs), sum(len(d) for d in docs) / len(docs)
-    df = Counter(w for d in docs for w in set(d))
-    qt = tok(query)
-    scored = []
-    for r, d in zip(rows, docs):
-        tf, score = Counter(d), 0.0
-        for w in qt:
-            if w in tf:
-                idf = math.log(1 + (N - df[w] + .5) / (df[w] + .5))
-                score += idf * tf[w] * 2.2 / (tf[w] + 1.2 * (0.25 + 0.75 * len(d) / avg))
-        scored.append((score, r))
-    scored.sort(key=lambda x: -x[0])
-    return [dict(text=r["text"], title=r["title"], sid=r["sid"]) for s, r in scored[:k] if s > 0] \
-        or [dict(text=r["text"], title=r["title"], sid=r["sid"]) for _, r in scored[:k]]
+        rows = q(
+            "SELECT c.text, s.title, s.id AS sid "
+            "FROM chunks c JOIN sources s ON s.id = c.source_id "
+            "WHERE c.course_id = ? LIMIT ?",
+            (course_id, k),
+        )
+    return [dict(text=r["text"], title=r["title"], sid=r["sid"]) for r in rows]
 
 
 def context_block(chunks):
     return "\n\n".join(f"[S{i+1}] ({c['title']})\n{c['text']}" for i, c in enumerate(chunks))
 
+
 # ----------------------------------------------------------------------------- course building
-LEVELS = {"beginner": "complete beginner", "intermediate": "intermediate", "advanced": "advanced"}
-
-
-def build_outline(course_id, topic, level, goal):
+def build_outline(course_id, topic, level, goal, year="adult"):
+    year_label, year_guide, _, _, outline_size = year_info(year)
     rows = q("SELECT text FROM chunks WHERE course_id=?", (course_id,))
     sample, total = [], 0
-    step = max(1, len(rows) // 14)
+    step = max(1, len(rows) // 35)
     for r in rows[::step]:
-        if total > 14000:
+        if total > 35000:
             break
         sample.append(r["text"])
         total += len(r["text"])
     return ask_json(
-        "You are an expert curriculum designer who builds Duolingo-style courses: short, focused, bite-sized lessons.",
-        f"Topic: {topic}\nLearner level: {LEVELS.get(level, level)}\nGoal: {goal or 'solid mastery'}\n\n"
+        "You are an expert curriculum designer who builds Duolingo-style courses: short, focused, bite-sized lessons. "
+        "Strictly keep every unit and lesson scoped to the learner's school year.",
+        f"Topic: {topic}\nSchool year: {year_label}\nDepth guidelines: {year_guide}\n"
+        f"Skill level: {LEVELS.get(level, level)}\nGoal: {goal or 'solid mastery'}\n\n"
         f"Source material:\n{chr(10).join(sample)}\n\n"
         'Design a course as JSON: {"title": str, "description": str, "units": [{"title": str, "summary": str, '
         '"lessons": [{"title": str, "goal": str}]}]}. '
-        "4-6 units, 3-5 lessons each, ordered from foundations to advanced. Each lesson teaches ONE small idea.")
+        f"{outline_size}, ordered from easiest to hardest. Each lesson teaches ONE small idea appropriate for {year_label} "
+        "(skip any advanced details in the source material that are above this school year).")
 
 
 EXERCISE_SPEC = """Each exercise is an object with a "concept" (short tag, 2-4 words) and "explain" (1-2 sentences shown after answering), plus:
@@ -391,15 +573,18 @@ EXERCISE_SPEC = """Each exercise is an object with a "concept" (short tag, 2-4 w
 
 def gen_lesson(course_id, unit, idx):
     c = q("SELECT * FROM courses WHERE id=?", (course_id,), one=True)
+    year_label, year_guide, _, _, _ = year_info(c["year"])
     outline = json.loads(c["outline"])
     u = outline["units"][unit]
     l = u["lessons"][idx]
     chunks = retrieve(course_id, f"{c['topic']} {u['title']} {l['title']} {l['goal']}", k=7)
     data = ask_json(
         "You are a warm, concise teacher creating a Duolingo-style lesson. Use ONLY the provided material for facts "
-        "(you may add simple analogies). Keep it bite-sized.",
+        "(you may add simple analogies). Strictly match reading level, vocabulary, and depth to the learner's school year — "
+        "leave out any advanced facts from the material that go beyond their grade.",
         f"Course: {outline['title']} | Unit: {u['title']} | Lesson: {l['title']} - {l['goal']}\n"
-        f"Learner level: {c['level']}\n\nMaterial:\n{context_block(chunks)}\n\n"
+        f"School year: {year_label}\nDepth guidelines: {year_guide}\nSkill level: {c['level']}\n\n"
+        f"Material:\n{context_block(chunks)}\n\n"
         'Return JSON: {"cards":[{"title":str,"body":str,"example":str}] (3-4 teaching cards, body <= 60 words, '
         'plain text), "exercises":[...]}\n'
         f"Create 8-10 varied exercises (mix all types, mostly mcq/tf/fill, at least one order or match).\n{EXERCISE_SPEC}",
@@ -408,6 +593,7 @@ def gen_lesson(course_id, unit, idx):
     q("INSERT OR REPLACE INTO lessons(course_id,unit,idx,content) VALUES (?,?,?,?)",
       (course_id, unit, idx, json.dumps(data)), commit=True)
     return data
+
 
 # ----------------------------------------------------------------------------- API
 @app.route("/")
@@ -437,7 +623,9 @@ def list_courses():
         o = json.loads(c["outline"])
         total = sum(len(u["lessons"]) for u in o["units"])
         done = q("SELECT COUNT(*) n FROM lessons WHERE course_id=? AND completed=1", (c["id"],), one=True)["n"]
-        out.append(dict(id=c["id"], title=o["title"], topic=c["topic"], level=c["level"], total=total, done=done))
+        yr = c["year"] or "adult"
+        out.append(dict(id=c["id"], title=o["title"], topic=c["topic"], level=c["level"],
+                        year=yr, year_label=year_info(yr)[0], total=total, done=done))
     return jsonify(out)
 
 
@@ -445,6 +633,7 @@ def list_courses():
 def create_course():
     topic = request.form.get("topic", "").strip()
     level = request.form.get("level", "beginner")
+    year = request.form.get("year", "adult")
     goal = request.form.get("goal", "").strip()
     use_web = request.form.get("web", "true") == "true"
     urls = [u.strip() for u in request.form.get("urls", "").splitlines() if u.strip()]
@@ -457,13 +646,18 @@ def create_course():
         return jsonify(error=f"You can keep up to {MAX_COURSES} courses. Delete one to make room."), 400
     if over_limit("course"):
         return too_many()
-    urls, files = urls[:5], files[:5]
-    cid = q("INSERT INTO courses(topic,level,goal,outline,created,owner) VALUES (?,?,?,?,?,?)",
-            (topic[:200], level if level in LEVELS else "beginner", goal[:300], "{}",
+    urls, files = urls[:10], files[:MAX_FILES_PER_UPLOAD]
+    level = level if level in LEVELS else "beginner"
+    year = year if year in YEARS else "adult"
+    cid = q("INSERT INTO courses(topic,level,year,goal,outline,created,owner) VALUES (?,?,?,?,?,?,?)",
+            (topic[:200], level, year, goal[:300], "{}",
              datetime.datetime.now().isoformat(), g.uid), commit=True)
     try:
         for f in files:
-            add_source(cid, "upload", f.filename, None, extract_file(f.filename, f.read()))
+            try:
+                add_source(cid, "upload", f.filename, None, extract_file(f.filename, f.stream))
+            except Exception as e:
+                print("file failed:", f.filename, e)
         for u in urls:
             try:
                 t, text = fetch_url(u)
@@ -471,13 +665,13 @@ def create_course():
             except Exception as e:
                 print("url failed", u, e)
         if use_web:
-            research_web(cid, topic, level, goal)
+            research_web(cid, topic, level, goal, year)
         if not q("SELECT 1 FROM chunks WHERE course_id=? LIMIT 1", (cid,)):
-            raise ValueError("No material found. Upload a file or enable web research.")
-        outline = build_outline(cid, topic, level, goal)
+            raise ValueError("No material found. Upload a readable file or enable web research.")
+        outline = build_outline(cid, topic, level, goal, year)
         q("UPDATE courses SET outline=? WHERE id=?", (json.dumps(outline), cid), commit=True)
     except Exception as e:
-        for t in ("sources", "chunks", "lessons", "concepts"):
+        for t in ("sources", "chunks", "chunks_fts", "lessons", "concepts"):
             q(f"DELETE FROM {t} WHERE course_id=?", (cid,), commit=True)
         q("DELETE FROM courses WHERE id=?", (cid,), commit=True)
         return jsonify(error=str(e)), 500
@@ -502,12 +696,14 @@ def get_course(cid):
                            (cid,))]
     sources = [dict(id=s["id"], kind=s["kind"], title=s["title"], url=s["url"])
                for s in q("SELECT * FROM sources WHERE course_id=?", (cid,))]
-    return jsonify(id=cid, outline=outline, concepts=concepts, sources=sources, level=c["level"])
+    yr = c["year"] or "adult"
+    return jsonify(id=cid, outline=outline, concepts=concepts, sources=sources,
+                   level=c["level"], year=yr, year_label=year_info(yr)[0])
 
 
 @app.route("/api/courses/<int:cid>", methods=["DELETE"])
 def delete_course(cid):
-    for t in ("sources", "chunks", "lessons", "concepts"):
+    for t in ("sources", "chunks", "chunks_fts", "lessons", "concepts"):
         q(f"DELETE FROM {t} WHERE course_id=?", (cid,), commit=True)
     q("DELETE FROM courses WHERE id=?", (cid,), commit=True)
     return jsonify(ok=True)
@@ -520,9 +716,12 @@ def more_sources(cid):
     if over_limit("source"):
         return too_many()
     n = 0
-    for f in request.files.getlist("files"):
-        n += bool(add_source(cid, "upload", f.filename, None, extract_file(f.filename, f.read())))
-    for u in [u.strip() for u in request.form.get("urls", "").splitlines() if u.strip()]:
+    for f in request.files.getlist("files")[:MAX_FILES_PER_UPLOAD]:
+        try:
+            n += bool(add_source(cid, "upload", f.filename, None, extract_file(f.filename, f.stream)))
+        except Exception as e:
+            print("file failed:", f.filename, e)
+    for u in [u.strip() for u in request.form.get("urls", "").splitlines() if u.strip()][:10]:
         try:
             t, text = fetch_url(u)
             n += bool(add_source(cid, "url", t, u, text))
@@ -530,7 +729,7 @@ def more_sources(cid):
             print("url failed", u, e)
     extra = request.form.get("research", "").strip()
     if extra:
-        n += research_web(cid, f"{c['topic']} - {extra}", c["level"], "")
+        n += research_web(cid, f"{c['topic']} - {extra}", c["level"], "", c["year"] or "adult")
     return jsonify(added=n)
 
 
@@ -589,6 +788,7 @@ def quiz(cid):
     n = max(3, min(20, int(request.json.get("n", 10))))
     focus = request.json.get("focus", "").strip()
     c = q("SELECT * FROM courses WHERE id=?", (cid,), one=True)
+    year_label, year_guide, _, _, _ = year_info(c["year"])
     outline = json.loads(c["outline"])
     weak = [r["name"] for r in q(
         "SELECT name FROM concepts WHERE course_id=? AND wrong>0 ORDER BY (correct*1.0/(correct+wrong)) LIMIT 6", (cid,))]
@@ -597,13 +797,15 @@ def quiz(cid):
     chunks = retrieve(cid, f"{c['topic']} {query}", k=8)
     try:
         data = ask_json(
-            "You are an exam writer creating a mastery quiz. Base every question on the material provided.",
-            f"Course: {outline['title']}\nLevel: {c['level']}\n"
+            "You are an exam writer creating a mastery quiz. Base every question on the material provided, "
+            "and strictly match the reading level and difficulty to the learner's school year.",
+            f"Course: {outline['title']}\nSchool year: {year_label}\nDepth guidelines: {year_guide}\n"
+            f"Skill level: {c['level']}\n"
             f"Weak concepts to emphasise (about half the questions): {weak or 'none yet - cover broadly'}\n"
             f"Focus request: {focus or 'none'}\nTopics covered: {', '.join(lesson_titles)}\n\n"
             f"Material:\n{context_block(chunks)}\n\n"
-            f'Return JSON {{"exercises":[...]}} with {n} questions of rising difficulty, mixing types. '
-            f"Include at least two application/scenario questions that need reasoning, not recall.\n{EXERCISE_SPEC}",
+            f'Return JSON {{"exercises":[...]}} with {n} questions of rising difficulty appropriate for {year_label}, mixing types. '
+            f"Include at least two simple scenario/reasoning questions suited to this age group.\n{EXERCISE_SPEC}",
             max_tokens=7000)
         return jsonify(data)
     except Exception as e:
@@ -623,11 +825,14 @@ def chat(cid):
         return jsonify(error="Send a message first."), 400
     use_web = bool(d.get("web"))
     c = q("SELECT * FROM courses WHERE id=?", (cid,), one=True)
+    year_label, year_guide, _, _, _ = year_info(c["year"])
     chunks = retrieve(cid, history[-1]["content"] + " " + c["topic"], k=6)
     weak = [r["name"] for r in q(
         "SELECT name FROM concepts WHERE course_id=? AND wrong>0 ORDER BY wrong DESC LIMIT 5", (cid,))]
     system = (
-        f"You are a friendly, Socratic tutor helping a {c['level']} learner master '{c['topic']}'.\n"
+        f"You are a friendly, Socratic tutor helping a learner in {year_label} ({c['level']} level) master '{c['topic']}'.\n"
+        f"Depth & reading-level guidelines: {year_guide}\n"
+        "Never overwhelm the learner with details above their school year.\n"
         "Ground answers in the study material below and cite it like [S1]. If the material doesn't cover "
         + ("the question, use web search and say so.\n" if use_web else "the question, say so, then answer cautiously from general knowledge.\n")
         + "Be concise. Explain with analogies and examples. After explaining, check understanding with ONE short "

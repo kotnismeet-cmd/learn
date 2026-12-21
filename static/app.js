@@ -44,27 +44,52 @@ async function showHome() {
         <label>Topic</label>
         <input type="text" name="topic" placeholder="e.g. Photosynthesis, Python decorators, Roman history…">
         <div class="row">
+          <div style="flex:1"><label>Which year are you in?</label>
+            <select name="year">
+              <optgroup label="Primary / Elementary">
+                <option value="grade_1_2">Grades 1–2 / Years 2–3 (Ages 6–8)</option>
+                <option value="grade_3_4">Grades 3–4 / Years 4–5 (Ages 8–10)</option>
+                <option value="grade_5">Grade 5 / Year 6 (Ages 10–11)</option>
+                <option value="grade_6">Grade 6 / Year 7 (Ages 11–12)</option>
+              </optgroup>
+              <optgroup label="Middle / High School">
+                <option value="grade_7_8">Grades 7–8 / Years 8–9 (Ages 12–14)</option>
+                <option value="grade_9_10" selected>Grades 9–10 / Years 10–11 (Ages 14–16)</option>
+                <option value="grade_11_12">Grades 11–12 / Years 12–13 (Ages 16–18)</option>
+              </optgroup>
+              <optgroup label="Higher Ed / Other">
+                <option value="university">University / College</option>
+                <option value="adult">Adult / Self-learner</option>
+              </optgroup>
+            </select></div>
           <div style="flex:1"><label>Level</label>
             <select name="level"><option>beginner</option><option>intermediate</option><option>advanced</option></select></div>
-          <div style="flex:2"><label>Goal (optional)</label>
-            <input type="text" name="goal" placeholder="e.g. pass my exam in 2 weeks"></div>
         </div>
-        <label>Your study material (PDF, DOCX, TXT, MD)</label>
-        <input type="file" name="files" multiple accept=".pdf,.docx,.txt,.md,.csv">
+        <label>Goal (optional)</label>
+        <input type="text" name="goal" placeholder="e.g. pass my exam in 2 weeks">
+        <label>Your study material (PDF, DOCX, PPTX, TXT, MD)</label>
+        <input type="file" name="files" multiple accept=".pdf,.docx,.pptx,.txt,.md,.csv">
         <label>Web pages to include (one URL per line)</label>
         <textarea name="urls" rows="2" placeholder="https://…"></textarea>
         <label style="font-weight:600"><input type="checkbox" name="web" checked> Also research the internet for this topic</label>
-        <p class="small">Lessons are built only from the material gathered here, so what you upload shapes what you learn. Your text is sent to Claude to build the course. See the <a href="/privacy" target="_blank">Privacy Policy</a>.</p>
+        <p class="small">Lessons are built only from the material gathered here, so what you upload shapes what you learn. Your text is sent to Gemini to build the course. See the <a href="/privacy" target="_blank">Privacy Policy</a>.</p>
         <button class="btn" id="goBtn">Create course</button>
       </form>
     </div>
     <h2>Your courses</h2>
     ${courses.length ? courses.map(c => `
       <div class="card course" data-id="${c.id}">
-        <div style="flex:1"><b>${esc(c.title)}</b><div class="small">${esc(c.level)} · ${c.done}/${c.total} lessons</div>
+        <div style="flex:1"><b>${esc(c.title)}</b><div class="small">${c.year_label ? esc(c.year_label) + " · " : ""}${esc(c.level)} · ${c.done}/${c.total} lessons${c.due ? ` · <span class="badge">${c.due} to review</span>` : ""}</div>
           <div class="bar" style="margin-top:8px"><i style="width:${c.total ? 100 * c.done / c.total : 0}%"></i></div></div>
         <button class="btn ghost del" data-id="${c.id}">Delete</button>
-      </div>`).join("") : '<p class="small">No courses yet. Create your first one above.</p>'}`;
+      </div>`).join("") : '<p class="small">No courses yet. Create your first one above.</p>'}
+    <div class="danger"><button class="btn ghost" id="wipe">Delete all my data</button>
+    <span class="small">Removes every course, score and setting tied to this browser.</span></div>`;
+  $("#wipe").onclick = async e => {
+    const b = e.target;
+    if (!b.dataset.arm) { b.dataset.arm = 1; b.textContent = "Click again to delete everything"; b.classList.add("red"); setTimeout(() => { if (b.isConnected) { delete b.dataset.arm; b.textContent = "Delete all my data"; b.classList.remove("red"); } }, 4000); return; }
+    try { await api("/me", { method: "DELETE" }); location.hash = ""; location.reload(); } catch (err) { alert(err.message); }
+  };
   $("#newForm").onsubmit = async e => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -84,6 +109,7 @@ async function showHome() {
 
 /* ------------------------------------------------------------------ course page */
 let tab = "path";
+const fmtDate = d => new Date(d + "T00:00:00").toLocaleDateString(undefined, { day: "numeric", month: "short" });
 async function showCourse(id) {
   course = await api("/courses/" + id);
   $("#chatFab").classList.remove("hidden");
@@ -92,20 +118,22 @@ async function showCourse(id) {
   const done = o.units.reduce((n, u) => n + u.lessons.filter(l => l.done).length, 0);
   app.innerHTML = `
     <a href="#/" class="small">← All courses</a>
-    <h1>${esc(o.title)}</h1><p class="small">${esc(o.description || "")}</p>
+    <h1>${esc(o.title)}</h1>
+    <p class="small">${course.year_label ? esc(course.year_label) + " · " : ""}${esc(course.level || "")}${o.description ? " — " + esc(o.description) : ""}</p>
     <div class="row"><div class="bar"><i style="width:${total ? 100 * done / total : 0}%"></i></div><span class="small">${done}/${total}</span></div>
     <div class="tabs">
-      <button class="tab" data-t="path">Learn</button><button class="tab" data-t="quiz">Quiz</button>
-      <button class="tab" data-t="mastery">Mastery</button><button class="tab" data-t="sources">Sources</button>
+      <button class="tab" data-t="path">Learn</button>
+      <button class="tab" data-t="revise">Revise${course.due_count ? ` <span class="badge">${course.due_count}</span>` : ""}</button>
+      <button class="tab" data-t="quiz">Quiz</button><button class="tab" data-t="mastery">Mastery</button><button class="tab" data-t="sources">Sources</button>
     </div>
     <div id="tabBody"></div>`;
   app.querySelectorAll(".tab").forEach(b => { b.classList.toggle("on", b.dataset.t === tab); b.onclick = () => { tab = b.dataset.t; showCourse(id); }; });
-  ({ path: renderPath, quiz: renderQuizTab, mastery: renderMastery, sources: renderSources })[tab]();
+  ({ path: renderPath, revise: renderRevise, quiz: renderQuizTab, mastery: renderMastery, sources: renderSources })[tab]();
 }
 
 function renderPath() {
-  let firstOpen = true;
-  $("#tabBody").innerHTML = course.outline.units.map((u, ui) => `
+  const banner = course.due_count ? `<div class="due-banner"><div><b>${course.due_count} concept${course.due_count > 1 ? "s" : ""} due for review today</b><div class="small">A few minutes now helps you remember them.</div></div><button class="btn" id="goRev">Revise now</button></div>` : "";
+  $("#tabBody").innerHTML = banner + course.outline.units.map((u, ui) => `
     <div class="unit ${ui % 2 ? "alt" : ""}"><h3>Unit ${ui + 1}: ${esc(u.title)}</h3><p>${esc(u.summary || "")}</p></div>
     <div class="path">${u.lessons.map((l, li) => {
       const prevDone = (ui === 0 && li === 0) || (li > 0 ? u.lessons[li - 1].done : course.outline.units[ui - 1].lessons.at(-1).done);
@@ -116,31 +144,53 @@ function renderPath() {
         <div class="nlabel">${esc(l.title)}${l.done ? `<br><span class="small">best ${l.best}%</span>` : ""}</div></div>`;
     }).join("")}</div>`).join("");
   app.querySelectorAll(".node:not(.locked)").forEach(b => b.onclick = () => startLesson(+b.dataset.u, +b.dataset.l));
+  if ($("#goRev")) $("#goRev").onclick = () => { tab = "revise"; showCourse(course.id); };
+}
+
+function renderRevise() {
+  const due = course.concepts.filter(c => c.is_due);
+  const upcoming = course.concepts.filter(c => !c.is_due && c.due).sort((a, b) => a.due.localeCompare(b.due));
+  $("#tabBody").innerHTML = `<div class="card"><h3>Daily revision</h3>
+    <p class="small">LearnIt brings each concept back after 1, 3, 7, 14 and 30 days. Miss one and it returns tomorrow.</p>
+    ${due.length ? `<p><b>${due.length} due today:</b> ${due.map(c => esc(c.name)).join(", ")}</p><p><button class="btn" id="revGo">Start revision</button></p>`
+      : `<p>Nothing is due today.${upcoming.length ? ` Next review: <b>${fmtDate(upcoming[0].due)}</b> (${esc(upcoming[0].name)}).` : " Finish a lesson and your first reviews will appear here."}</p>`}
+    </div>`;
+  if ($("#revGo")) $("#revGo").onclick = async e => {
+    e.target.disabled = true; e.target.innerHTML = '<span class="spin"></span>Preparing your revision…';
+    try {
+      const d = await post(`/courses/${course.id}/revise`, {});
+      if (d.empty) return showCourse(course.id);
+      runSession({ title: "Revision", exercises: d.exercises, cards: [], kind: "revise" });
+    } catch (err) { alert(err.message); renderRevise(); }
+  };
 }
 
 function renderQuizTab() {
   $("#tabBody").innerHTML = `
     <div class="card">
       <h3>Mastery quiz</h3>
-      <p class="small">Fresh questions every time, weighted toward concepts you've missed.</p>
+      <p class="small">Fresh questions every time, weighted toward concepts you've missed. Practice as much as you like.</p>
       <label>Focus on (optional)</label><input type="text" id="qFocus" placeholder="e.g. chapter 3, a specific concept">
       <label>Questions</label><select id="qN"><option>5</option><option selected>10</option><option>15</option><option>20</option></select>
+      <label style="font-weight:600"><input type="checkbox" id="qExam"> Exam mode: timed, answers explained only at the end</label>
       <p><button class="btn blue" id="qGo">Start quiz</button></p>
     </div>`;
   $("#qGo").onclick = async e => {
-    e.target.disabled = true; e.target.innerHTML = '<span class="spin"></span>Writing your quiz…';
+    e.target.disabled = true; e.target.innerHTML = '<span class="spin"></span>Writing and checking your quiz…';
     try {
-      const d = await post(`/courses/${course.id}/quiz`, { n: +$("#qN").value, focus: $("#qFocus").value });
-      runSession({ title: "Mastery quiz", exercises: d.exercises, cards: [], kind: "quiz", hearts: 99 });
+      const n = +$("#qN").value, exam = $("#qExam").checked;
+      const d = await post(`/courses/${course.id}/quiz`, { n, focus: $("#qFocus").value });
+      runSession({ title: exam ? "Exam" : "Mastery quiz", exercises: d.exercises, cards: [], kind: "quiz", exam, timer: exam ? Math.round(n * 75) : 0 });
     } catch (err) { alert(err.message); renderQuizTab(); }
   };
 }
 
 function renderMastery() {
   const c = course.concepts;
+  const when = x => !x.due ? "" : x.is_due ? "review due" : x.stage >= 5 ? "mastered" : "next review " + fmtDate(x.due);
   $("#tabBody").innerHTML = c.length ? `<div class="card"><h3>Concept mastery</h3>
-    ${c.map(x => `<div class="mast"><span class="n">${esc(x.name)}</span><div class="bar"><i style="width:${x.mastery}%;background:${x.mastery > 75 ? "var(--g)" : x.mastery > 45 ? "var(--y)" : "var(--r)"}"></i></div><span class="small">${x.mastery}%</span></div>`).join("")}
-    </div><p class="small">Red bars are your weak spots; the quiz focuses on them.</p>`
+    ${c.map(x => `<div class="mast"><span class="n">${esc(x.name)}<br><span class="small">${when(x)}</span></span><div class="bar"><i style="width:${x.mastery}%;background:${x.mastery > 75 ? "var(--g)" : x.mastery > 45 ? "var(--y)" : "var(--r)"}"></i></div><span class="small">${x.mastery}%</span></div>`).join("")}
+    </div><p class="small">Red bars are your weak spots. Quizzes and revision focus on them.</p>`
     : '<p class="small">Finish a lesson to see your mastery map.</p>';
 }
 
@@ -148,7 +198,7 @@ function renderSources() {
   const S = course.sources;
   $("#tabBody").innerHTML = `
     <div class="card"><h3>Add more material</h3>
-      <input type="file" id="sFiles" multiple accept=".pdf,.docx,.txt,.md,.csv">
+      <input type="file" id="sFiles" multiple accept=".pdf,.docx,.pptx,.txt,.md,.csv">
       <textarea id="sUrls" rows="2" placeholder="URLs, one per line"></textarea>
       <input type="text" id="sResearch" placeholder="Research the web for… (e.g. 'common exam questions')">
       <p><button class="btn blue" id="sAdd">Add</button></p>
@@ -165,42 +215,53 @@ function renderSources() {
   };
 }
 
-/* ------------------------------------------------------------------ lesson / quiz player */
+/* ------------------------------------------------------------------ lesson / quiz / revision player */
 async function startLesson(u, l) {
-  app.insertAdjacentHTML("beforeend", `<div class="player" id="loading"><div class="pbody center" style="margin-top:30vh"><div class="big">🦉</div><p><span class="spin"></span>Preparing your lesson…</p></div></div>`);
+  app.insertAdjacentHTML("beforeend", `<div class="player" id="loading"><div class="pbody center" style="margin-top:30vh"><p><span class="spin"></span>Preparing and checking your lesson…</p></div></div>`);
   try {
     const d = await api(`/courses/${course.id}/lesson/${u}/${l}`);
     $("#loading").remove();
-    runSession({ ...d, kind: "lesson", unit: u, idx: l, hearts: 5 });
+    runSession({ ...d, kind: "lesson", unit: u, idx: l, prevBest: course.outline.units[u].lessons[l].best || 0 });
   } catch (err) { $("#loading").remove(); alert(err.message); }
+}
+
+const srcLine = s => s ? `<div class="srcnote"><b>From your notes:</b> “${esc(s.quote)}” <span class="small">· ${esc(s.title)}</span></div>` : `<div class="srcnote ai">AI explanation, not tied to a specific source. Check important facts.</div>`;
+function answerText(e) {
+  if (e.type === "mcq") return e.options[e.answer];
+  if (e.type === "tf") return e.answer ? "True" : "False";
+  if (e.type === "order") return e.items.map((t, i) => (i + 1) + ". " + t).join("  ");
+  if (e.type === "match") return e.pairs.map(p => p[0] + " → " + p[1]).join("; ");
+  if (e.type === "num") return e.answer + (e.unit ? " " + e.unit : "");
+  return e.answer;
 }
 
 function runSession(s) {
   const queue = [...(s.cards || []).map(c => ({ _card: c })), ...s.exercises.map(e => ({ ...e }))];
   const totalEx = s.exercises.length;
-  let pos = 0, hearts = s.hearts, correctFirst = 0, xp = 0, answered = 0;
-  const results = [];
-  const seen = new Set();
+  let pos = 0, correctFirst = 0, xp = 0, answered = 0, timeLeft = s.timer || 0, tick = null, ended = false;
+  const results = [], missed = [], seen = new Set(), retried = new Set();
   const el = document.createElement("div");
   el.className = "player"; document.body.appendChild(el);
 
-  const exit = () => { el.remove(); showCourse(course.id); };
+  const exit = () => { clearInterval(tick); el.remove(); showCourse(course.id); };
+  const mmss = t => Math.floor(t / 60) + ":" + String(t % 60).padStart(2, "0");
   function frame(body, foot) {
-    el.innerHTML = `<div class="ptop"><button class="x" id="pq">✕</button><div class="bar"><i style="width:${100 * answered / Math.max(1, totalEx)}%"></i></div>
-      <b>${s.hearts < 99 ? "♥ " + hearts : ""}</b></div><div class="pbody">${body}</div><div class="pfoot" id="pf"><div class="in">${foot}</div></div>`;
+    el.innerHTML = `<div class="ptop"><button class="x" id="pq" aria-label="Quit">✕</button><div class="bar"><i style="width:${100 * answered / Math.max(1, totalEx)}%"></i></div>
+      <b class="timer" id="tm">${s.timer ? mmss(timeLeft) : ""}</b></div><div class="pbody">${body}</div><div class="pfoot" id="pf"><div class="in">${foot}</div></div>`;
     $("#pq").onclick = () => confirm("Quit? Progress in this session will be lost.") && exit();
   }
+  if (s.timer) tick = setInterval(() => { timeLeft--; const t = $("#tm"); if (t) t.textContent = mmss(Math.max(0, timeLeft)); if (timeLeft <= 0) finish(); }, 1000);
 
   function next() {
-    if (hearts <= 0) return finish(true);
-    if (pos >= queue.length) return finish(false);
+    if (ended) return;
+    if (pos >= queue.length) return finish();
     const item = queue[pos];
     item._card ? showCard(item._card) : showExercise(item);
   }
 
   function showCard(c) {
-    frame(`<h2>${esc(c.title)}</h2><div class="teach">${esc(c.body)}${c.example ? `<div class="ex">💡 ${esc(c.example)}</div>` : ""}</div>`,
-      `<span></span><button class="btn" id="cont">Continue</button>`);
+    frame(`<h2>${esc(c.title)}</h2><div class="teach">${esc(c.body)}${c.example ? `<div class="ex">💡 ${esc(c.example)}</div>` : ""}${srcLine(c.source)}</div>`,
+      `<span class="small">AI can make mistakes. Check key facts with your textbook.</span><button class="btn" id="cont">Continue</button>`);
     $("#cont").onclick = () => { pos++; next(); };
   }
 
@@ -208,12 +269,13 @@ function runSession(s) {
     let getAnswer, locked = false;
     let body = `<h2>${esc(ex.q)}</h2>`;
     if (ex.type === "mcq") {
-      const opts = shuffle(ex.options.map((t, i) => ({ t, i })));
-      body += opts.map((o, k) => `<button class="opt" data-i="${o.i}">${esc(o.t)}</button>`).join("");
+      body += shuffle(ex.options.map((t, i) => ({ t, i }))).map(o => `<button class="opt" data-i="${o.i}">${esc(o.t)}</button>`).join("");
     } else if (ex.type === "tf") {
       body += `<button class="opt" data-i="true">True</button><button class="opt" data-i="false">False</button>`;
     } else if (ex.type === "fill") {
       body += `<input class="fill" id="fillIn" autocomplete="off" placeholder="Type your answer">`;
+    } else if (ex.type === "num") {
+      body += `<div class="row"><input class="fill" id="numIn" inputmode="decimal" autocomplete="off" placeholder="Your answer" style="flex:1">${ex.unit ? `<b>${esc(ex.unit)}</b>` : ""}</div>`;
     } else if (ex.type === "order") {
       body += `<div class="ans" id="ans"></div><div class="bank" id="bank"></div>`;
     } else if (ex.type === "match") {
@@ -231,15 +293,21 @@ function runSession(s) {
         value = b.dataset.i; setReady(true);
       });
       getAnswer = () => {
-        const right = ex.type === "tf" ? String(ex.answer) : String(ex.answer);
+        const right = String(ex.answer);
         el.querySelectorAll(".opt").forEach(b => { if (b.dataset.i === right) b.classList.add("ok"); else if (b.classList.contains("sel")) b.classList.add("bad"); });
         return value === right;
       };
-    } else if (ex.type === "fill") {
-      const inp = $("#fillIn"); inp.focus();
+    } else if (ex.type === "fill" || ex.type === "num") {
+      const inp = $(ex.type === "fill" ? "#fillIn" : "#numIn"); inp.focus();
       inp.oninput = () => setReady(inp.value.trim());
       inp.onkeydown = e => e.key === "Enter" && !check.disabled && check.click();
-      getAnswer = () => { const acc = [ex.answer, ...(ex.accept || [])].map(norm); inp.disabled = true; return acc.includes(norm(inp.value)); };
+      getAnswer = () => {
+        inp.disabled = true;
+        if (ex.type === "fill") return [ex.answer, ...(ex.accept || [])].map(norm).includes(norm(inp.value));
+        const v = parseFloat(inp.value.replace(/,/g, "")), a = +ex.answer;
+        const tol = +ex.tolerance > 0 ? +ex.tolerance : Math.abs(a) * 0.01;
+        return Number.isFinite(v) && Math.abs(v - a) <= tol + 1e-9;
+      };
     } else if (ex.type === "order") {
       const placed = [], bank = shuffle(ex.items.map((t, i) => ({ t, i })));
       const draw = () => {
@@ -251,7 +319,6 @@ function runSession(s) {
       };
       draw();
       getAnswer = () => placed.every((p, k) => p.i === k);
-      ex._reveal = () => `Correct order: ${ex.items.map((t, i) => (i + 1) + ". " + t).join("  ")}`;
     } else if (ex.type === "match") {
       const L = shuffle(ex.pairs.map((p, i) => ({ t: p[0], i }))), R = shuffle(ex.pairs.map((p, i) => ({ t: p[1], i })));
       let selL = null, left = ex.pairs.length, mistakes = 0;
@@ -264,38 +331,55 @@ function runSession(s) {
         else { mistakes++; b.classList.add("wrong"); setTimeout(() => b.classList.remove("wrong"), 500); }
       });
       getAnswer = () => mistakes === 0;
-      ex._reveal = () => "Pairs: " + ex.pairs.map(p => p[0] + " → " + p[1]).join("; ");
     }
 
     check.onclick = () => {
+      if (ended) return;
       locked = true;
       const ok = getAnswer();
       const firstTry = !seen.has(ex);
       seen.add(ex);
-      if (firstTry) results.push({ concept: ex.concept || "general", correct: ok });
-      if (ok) { if (firstTry) { correctFirst++; xp += 10; } } else { hearts--; queue.push(ex); }   // wrong -> retry at end
-      if (firstTry) answered++;
-      const reveal = !ok && ex._reveal ? `<div class="small">${esc(ex._reveal())}</div>` : !ok && ex.type === "fill" ? `<div class="small">Answer: ${esc(ex.answer)}</div>` : "";
+      if (firstTry) { results.push({ concept: ex.concept || "general", correct: ok }); answered++; }
+      if (ok) { if (firstTry) { correctFirst++; xp += 10; } else xp += 5; }
+      else {
+        if (firstTry) missed.push(ex);
+        if (!s.exam && !retried.has(ex)) { retried.add(ex); queue.push(ex); }        // one more try later, no penalty
+      }
+      const bar = el.querySelector(".ptop .bar > i"); if (bar) bar.style.width = (100 * answered / Math.max(1, totalEx)) + "%";
       const pf = $("#pf"); pf.className = "pfoot " + (ok ? "ok" : "bad");
-      pf.innerHTML = `<div class="in"><div><b>${ok ? "Correct! 🎉" : "Not quite"}</b>${reveal}<div class="small" style="color:inherit">${esc(ex.explain || "")}</div></div><button class="btn ${ok ? "" : "red"}" id="cont">Continue</button></div>`;
+      if (s.exam) {
+        pf.innerHTML = `<div class="in"><div><b>Answer saved</b></div><button class="btn" id="cont">Next</button></div>`;
+      } else {
+        const reveal = !ok ? `<div class="small">Answer: ${esc(answerText(ex))}</div>` : "";
+        pf.innerHTML = `<div class="in"><div><b>${ok ? "Correct" : "Not quite. This one will come back."}</b>${reveal}
+          <div class="small" style="color:inherit">${esc(ex.explain || "")}</div>${srcLine(ex.source)}
+          <button class="linkbtn" id="rep">Report a problem with this question</button></div>
+          <button class="btn ${ok ? "" : "red"}" id="cont">Continue</button></div>`;
+        $("#rep").onclick = async e => {
+          try { await post(`/courses/${course.id}/report`, { question: ex.q, ref: ex.concept, reason: "wrong or unclear" }); e.target.textContent = "Reported. Thank you."; } catch (err) { e.target.textContent = err.message; }
+          e.target.disabled = true;
+        };
+      }
       $("#cont").onclick = () => { pos++; next(); };
       $("#cont").focus();
     };
   }
 
-  async function finish(failed) {
+  async function finish() {
+    if (ended) return; ended = true; clearInterval(tick);
     const score = Math.round(100 * correctFirst / Math.max(1, totalEx));
-    if (!failed) xp += 10;
-    try { await post(`/courses/${course.id}/result`, { kind: s.kind, unit: s.unit, idx: s.idx, results, xp, score }); } catch (e) { }
-    el.innerHTML = `<div class="pbody center" style="margin-top:14vh">
-      <div class="big">${failed ? "💔" : score >= 80 ? "🏆" : "👍"}</div>
-      <h1>${failed ? "Out of hearts" : "Lesson complete!"}</h1>
-      <p>${failed ? "Review the material and try again." : `You scored <b>${score}%</b> and earned <b>${xp} XP</b>.`}</p>
-      ${s.kind === "lesson" && !failed ? `<p class="small">Wrong answers are tracked so your quizzes and tutor focus on them.</p>` : ""}
-      <p><button class="btn" id="done">Continue</button>
-      ${failed ? `<button class="btn ghost" id="askT">Ask the tutor</button>` : ""}</p></div>`;
+    xp += 10;
+    if (s.kind === "lesson" && s.prevBest > 0 && score > s.prevBest) xp += 20;             // reward improvement
+    try { await post(`/courses/${course.id}/result`, { kind: s.kind === "lesson" ? "lesson" : "quiz", unit: s.unit, idx: s.idx, results, xp, score }); } catch (e) { }
+    const weak = [...new Set(missed.map(m => m.concept || "general"))];
+    const review = s.exam && missed.length ? `<div class="reviewlist"><h3>What to review</h3>${missed.map(m => `<div class="card"><b>${esc(m.q)}</b><div class="small">Answer: ${esc(answerText(m))}</div><div class="small">${esc(m.explain || "")}</div>${srcLine(m.source)}</div>`).join("")}</div>` : "";
+    el.innerHTML = `<div class="pbody center" style="margin-top:8vh">
+      <div class="big">${score >= 80 ? "🏆" : score >= 50 ? "👍" : "💪"}</div>
+      <h1>${s.exam ? "Exam finished" : s.kind === "revise" ? "Revision done" : "Lesson complete"}</h1>
+      <p>You scored <b>${score}%</b> and earned <b>${xp} XP</b>.</p>
+      ${weak.length ? `<p class="small">To revisit: ${weak.map(esc).join(", ")}. These come back tomorrow in Revise.</p>` : `<p class="small">Nothing missed. Your next review is scheduled automatically.</p>`}
+      <p><button class="btn" id="done">Continue</button></p>${review}</div>`;
     $("#done").onclick = exit;
-    if ($("#askT")) $("#askT").onclick = () => { exit(); setTimeout(() => $("#chatFab").click(), 300); };
     refreshStats();
   }
   next();

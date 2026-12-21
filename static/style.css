@@ -129,3 +129,13 @@ label{display:block;margin-top:14px;font:700 13px var(--body);letter-spacing:.02
 #chatForm button{border:0;background:var(--b);color:#fff;font-weight:700;border-radius:12px;padding:0 18px;cursor:pointer}
 .foot{text-align:center;padding:12px 16px 100px;font-size:13px}.foot a{color:var(--mut)}
 @media(max-width:560px){.mast span.n{width:110px}.pbody h2{margin-top:2px}}
+.badge{display:inline-block;background:var(--b);color:#fff;border-radius:999px;padding:1px 8px;font:500 11px var(--mono)}
+.due-banner{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;margin:6px 0 4px;padding:14px 16px;border:1px solid var(--b);border-radius:16px;background:var(--sel-bg)}
+.srcnote{margin-top:12px;padding:10px 12px;border-left:3px solid var(--teal);background:var(--card);border-radius:4px 10px 10px 4px;font-size:14px;color:var(--fg);text-align:left}
+.srcnote.ai{border-left-color:var(--y);color:var(--mut)}
+.linkbtn{background:none;border:0;padding:6px 0 0;color:var(--mut);font:600 12px var(--body);text-decoration:underline;cursor:pointer}
+.timer{font:700 15px var(--mono);color:var(--y)}
+.reviewlist{text-align:left;margin-top:24px}
+.danger{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:34px 0 0;padding-top:18px;border-top:1px solid var(--line)}
+.pfoot .small{color:inherit;opacity:.85}
+.pfoot .srcnote b,.teach .srcnote b{font:700 12px var(--body);color:var(--teal);letter-spacing:.02em}

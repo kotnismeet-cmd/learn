@@ -988,13 +988,14 @@ def delete_course(cid):
 
 @app.route("/api/courses/<int:cid>/sources", methods=["POST"])
 def more_sources(cid):
-    """Add more study material later (files, URLs) or refresh web research in parallel."""
+    """Add more study material later (files, URLs) or refresh web research in parallel, and optionally rebuild the course path."""
     c = q("SELECT * FROM courses WHERE id=?", (cid,), one=True)
     if over_limit("source"):
         return too_many()
     files = request.files.getlist("files")[:MAX_FILES_PER_UPLOAD]
     urls = [u.strip() for u in request.form.get("urls", "").splitlines() if u.strip()][:10]
     extra = request.form.get("research", "").strip()
+    rebuild = request.form.get("rebuild", "false") == "true"
 
     n = 0
     file_tasks, url_tasks, web_fut = [], [], None
@@ -1019,7 +1020,36 @@ def more_sources(cid):
                 print("url failed:", u, e)
         if web_fut is not None:
             n += store_web_items(cid, web_fut.result())
-    return jsonify(added=n)
+
+    rebuilt = False
+    if n > 0:
+        if rebuild:
+            try:
+                outline = build_outline(cid, c["topic"], c["level"], c["goal"], c["year"] or "adult")
+                q("DELETE FROM lessons WHERE course_id=?", (cid,), commit=True)
+                q("UPDATE courses SET outline=? WHERE id=?", (json.dumps(outline), cid), commit=True)
+                _prefetch_lesson_bg(cid, 0, 0)
+                rebuilt = True
+            except Exception as e:
+                return jsonify(error=f"Added {n} source(s), but rebuilding the course path failed: {e}"), 500
+        else:
+            # Clear uncompleted cached lessons (including pre-fetched ones) so they regenerate using the new material
+            q("DELETE FROM lessons WHERE course_id=? AND completed=0", (cid,), commit=True)
+            outline = json.loads(c["outline"])
+            done_set = {
+                (r["unit"], r["idx"])
+                for r in q("SELECT unit, idx FROM lessons WHERE course_id=? AND completed=1", (cid,))
+            }
+            for ui, u in enumerate(outline.get("units") or []):
+                for li, _ in enumerate(u.get("lessons") or []):
+                    if (ui, li) not in done_set:
+                        _prefetch_lesson_bg(cid, ui, li)
+                        break
+                else:
+                    continue
+                break
+
+    return jsonify(added=n, rebuilt=rebuilt)
 
 
 @app.route("/api/courses/<int:cid>/lesson/<int:unit>/<int:idx>")

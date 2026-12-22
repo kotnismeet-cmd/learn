@@ -33,3 +33,10 @@ Open http://127.0.0.1:5000
 - **Speed & upload tuning:** `GEMINI_MODEL` (`gemini-3.5-flash-lite`), `GEMINI_FALLBACK_MODELS` (`gemini-3.8-flash,gemini-4-hydrogen`), `MAX_CONCURRENT_AI` (4), `PREFETCH_LESSONS` (`true`), `CACHE_TTL_DAYS` (14), `MAX_UPLOAD_MB` (50), `MAX_FILES_PER_UPLOAD` (15), `MAX_CHARS_PER_FILE` (250000).
 - **Safe URLs:** pasted links to internal or private addresses are refused.
 - Deploy with `render.yaml` (Render) or the `Procfile`; set `GEMINI_API_KEY` as a secret.
+
+## Persistent Database with Supabase (Free on Render)
+Render's free tier resets local disk storage whenever the app sleeps or redeploys, which deletes `learnit.db`. To keep courses permanently for free:
+1. Create a free project at [supabase.com](https://supabase.com).
+2. Click **Connect** -> **Connection string** -> choose **Transaction pooler** (or **Session pooler** — both are IPv4-compatible with Render) and copy the `postgresql://...` URI (replace `[YOUR-PASSWORD]` with your database password).
+3. In Render -> **Environment**, add `DATABASE_URL` with that URI and redeploy.
+4. `app.py` automatically creates all PostgreSQL tables and full-text search (`tsvector` + GIN) indexes on startup (the raw SQL is also included in `supabase_schema.sql`).

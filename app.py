@@ -4,7 +4,9 @@ LearnIt - a fast, adaptive learning app (Duolingo-style lessons + quizzes + tuto
 Knowledge comes from:
   1. The web      (Gemini web search tool + batched Wikipedia / Simple Wikipedia)
   2. Your uploads (PDF, DOCX, PPTX, TXT, MD, CSV) and pasted URLs
-Everything is chunked and retrieved via SQLite FTS5 (BM25) so lessons, quizzes and chat stay grounded.
+Storage:
+  - Set DATABASE_URL (e.g. Supabase PostgreSQL URI) for persistent cloud storage + native tsvector search.
+  - Otherwise falls back to local SQLite (learnit.db) with WAL + FTS5 search.
 """
 from concurrent.futures import ThreadPoolExecutor
 import datetime
@@ -43,6 +45,15 @@ FALLBACK_MODELS = [
     if m.strip()
 ]
 DB_PATH = os.getenv("DB_PATH", "learnit.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
+IS_PG = DATABASE_URL.startswith("postgresql://")
+
+if IS_PG:
+    import psycopg
+    from psycopg.rows import dict_row
+
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", 50))
 MAX_FILES_PER_UPLOAD = int(os.getenv("MAX_FILES_PER_UPLOAD", 15))
 MAX_CHARS_PER_FILE = int(os.getenv("MAX_CHARS_PER_FILE", 250_000))  # ~120 pages of text
@@ -70,8 +81,8 @@ def file_too_large(_):
     return jsonify(error=f"Upload too large. Keep total files under {MAX_UPLOAD_MB} MB."), 413
 
 
-# ----------------------------------------------------------------------------- DB (thread-local pooled WAL + FTS5)
-SCHEMA = """
+# ----------------------------------------------------------------------------- DB (Supabase PostgreSQL or SQLite WAL)
+SCHEMA_SQLITE = """
 CREATE TABLE IF NOT EXISTS courses(
   id INTEGER PRIMARY KEY, topic TEXT, level TEXT, year TEXT DEFAULT 'adult',
   goal TEXT, outline TEXT, created TEXT, owner TEXT);
@@ -89,7 +100,7 @@ CREATE TABLE IF NOT EXISTS concepts(
   PRIMARY KEY(course_id, name));
 CREATE TABLE IF NOT EXISTS stats(
   id INTEGER PRIMARY KEY CHECK (id = 1), xp INT DEFAULT 0, streak INT DEFAULT 0, last_day TEXT);
-INSERT OR IGNORE INTO stats(id) VALUES (1);
+INSERT INTO stats(id) VALUES (1) ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS users(
   uid TEXT PRIMARY KEY, xp INT DEFAULT 0, streak INT DEFAULT 0, last_day TEXT);
 CREATE TABLE IF NOT EXISTS usage(
@@ -104,17 +115,69 @@ CREATE INDEX IF NOT EXISTS idx_lessons_course ON lessons(course_id);
 CREATE INDEX IF NOT EXISTS idx_concepts_course ON concepts(course_id);
 """
 
+SCHEMA_PG = """
+CREATE TABLE IF NOT EXISTS courses(
+  id SERIAL PRIMARY KEY, topic TEXT, level TEXT, year TEXT DEFAULT 'adult',
+  goal TEXT, outline TEXT, created TEXT, owner TEXT);
+CREATE TABLE IF NOT EXISTS sources(
+  id SERIAL PRIMARY KEY, course_id INT, kind TEXT, title TEXT, url TEXT);
+CREATE TABLE IF NOT EXISTS chunks(
+  id SERIAL PRIMARY KEY, course_id INT, source_id INT, text TEXT,
+  tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', coalesce(text, ''))) STORED);
+CREATE TABLE IF NOT EXISTS lessons(
+  course_id INT, unit INT, idx INT, content TEXT, completed INT DEFAULT 0, best INT DEFAULT 0,
+  PRIMARY KEY(course_id, unit, idx));
+CREATE TABLE IF NOT EXISTS concepts(
+  course_id INT, name TEXT, correct INT DEFAULT 0, wrong INT DEFAULT 0, last TEXT,
+  PRIMARY KEY(course_id, name));
+CREATE TABLE IF NOT EXISTS stats(
+  id INT PRIMARY KEY CHECK (id = 1), xp INT DEFAULT 0, streak INT DEFAULT 0, last_day TEXT);
+INSERT INTO stats(id) VALUES (1) ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS users(
+  uid TEXT PRIMARY KEY, xp INT DEFAULT 0, streak INT DEFAULT 0, last_day TEXT);
+CREATE TABLE IF NOT EXISTS usage(
+  k TEXT, day TEXT, kind TEXT, n INT DEFAULT 0, PRIMARY KEY(k, day, kind));
+CREATE TABLE IF NOT EXISTS research_cache(
+  topic_key TEXT, year TEXT, level TEXT, sources_json TEXT, outline_json TEXT, updated TEXT,
+  PRIMARY KEY(topic_key, year, level));
+CREATE INDEX IF NOT EXISTS idx_courses_owner ON courses(owner);
+CREATE INDEX IF NOT EXISTS idx_sources_course ON sources(course_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_course ON chunks(course_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_tsv ON chunks USING GIN(tsv);
+CREATE INDEX IF NOT EXISTS idx_lessons_course ON lessons(course_id);
+CREATE INDEX IF NOT EXISTS idx_concepts_course ON concepts(course_id);
+"""
+
 _db_local = threading.local()
+
+
+def _sql(sql):
+    return sql.replace("?", "%s") if IS_PG else sql
+
+
+def _close_thread_db():
+    conn = getattr(_db_local, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    _db_local.conn = None
 
 
 def get_db():
     conn = getattr(_db_local, "conn", None)
+    if IS_PG:
+        if conn is None or getattr(conn, "closed", True):
+            kw = dict(row_factory=dict_row, prepare_threshold=None, connect_timeout=15)
+            if "sslmode=" not in DATABASE_URL:
+                kw["sslmode"] = "require"
+            conn = psycopg.connect(DATABASE_URL, **kw)
+            _db_local.conn = conn
+        return conn
+
     if conn is None or getattr(_db_local, "path", None) != DB_PATH:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        _close_thread_db()
         conn = sqlite3.connect(DB_PATH, timeout=15)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
@@ -128,19 +191,48 @@ def get_db():
     return conn
 
 
-def q(sql, args=(), one=False, commit=False):
-    conn = get_db()
-    cur = conn.execute(sql, args)
-    if commit:
-        conn.commit()
-        return cur.lastrowid
-    rows = cur.fetchall()
-    return (rows[0] if rows else None) if one else rows
+def q(sql, args=(), one=False, commit=False, returning_id=False):
+    for attempt in range(2):
+        conn = get_db()
+        try:
+            stmt = _sql(sql)
+            if returning_id and IS_PG:
+                stmt = stmt.rstrip().rstrip(";") + " RETURNING id"
+            cur = conn.execute(stmt, args)
+            if returning_id:
+                rid = cur.fetchone()["id"] if IS_PG else cur.lastrowid
+                conn.commit()
+                return rid
+            if commit:
+                conn.commit()
+                return None if IS_PG else cur.lastrowid
+            rows = cur.fetchall()
+            return (rows[0] if rows else None) if one else rows
+        except Exception as e:
+            if IS_PG:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                if attempt == 0 and isinstance(e, (psycopg.OperationalError, psycopg.InterfaceError)):
+                    _close_thread_db()
+                    continue
+            raise
 
 
 def init_db():
     conn = get_db()
-    conn.executescript(SCHEMA)
+    if IS_PG:
+        for stmt in SCHEMA_PG.split(";"):
+            s = stmt.strip()
+            if s:
+                conn.execute(s)
+        conn.execute("ALTER TABLE courses ADD COLUMN IF NOT EXISTS owner TEXT")
+        conn.execute("ALTER TABLE courses ADD COLUMN IF NOT EXISTS year TEXT DEFAULT 'adult'")
+        conn.commit()
+        return
+
+    conn.executescript(SCHEMA_SQLITE)
     for col in ("owner TEXT", "year TEXT DEFAULT 'adult'"):
         try:
             conn.execute(f"ALTER TABLE courses ADD COLUMN {col}")
@@ -175,7 +267,7 @@ def identify():
     if not re.fullmatch(r"[0-9a-f]{32}", g.uid):
         g.uid, g.new_uid = uuid.uuid4().hex, True
     if g.new_uid or not q("SELECT 1 FROM users WHERE uid=?", (g.uid,), one=True):
-        q("INSERT OR IGNORE INTO users(uid) VALUES (?)", (g.uid,), commit=True)
+        q("INSERT INTO users(uid) VALUES (?) ON CONFLICT DO NOTHING", (g.uid,), commit=True)
     cid = (request.view_args or {}).get("cid")
     if cid is not None and not q("SELECT 1 FROM courses WHERE id=? AND owner=?", (cid, g.uid), one=True):
         return jsonify(error="not found"), 404
@@ -222,11 +314,9 @@ def over_limit(kind):
         if row and row["n"] >= LIMITS[kind] * mult:
             return True
     conn = get_db()
+    stmt = _sql("INSERT INTO usage(k,day,kind,n) VALUES (?,?,?,1) ON CONFLICT(k,day,kind) DO UPDATE SET n=usage.n+1")
     for k, _ in keys:
-        conn.execute(
-            "INSERT INTO usage(k,day,kind,n) VALUES (?,?,?,1) ON CONFLICT(k,day,kind) DO UPDATE SET n=n+1",
-            (k, day, kind),
-        )
+        conn.execute(stmt, (k, day, kind))
     conn.commit()
     return False
 
@@ -373,7 +463,6 @@ def ask(system, user=None, messages=None, max_tokens=3000, web=False, json_mode=
                 return text, cites
             except Exception as e:
                 last_err = e
-                # If a model rejects response_mime_type, retry once without it
                 if json_mode and "mime" in str(e).lower():
                     cfg.pop("response_mime_type", None)
                     config = types.GenerateContentConfig(**cfg)
@@ -381,7 +470,6 @@ def ask(system, user=None, messages=None, max_tokens=3000, web=False, json_mode=
                     continue
                 if not _is_transient(e):
                     raise
-                # Fast jittered backoff outside the semaphore so other users aren't blocked
                 time.sleep((1.5 ** attempt) + random.uniform(0.2, 0.8))
         print(f"Model {model_name} busy ({last_err}); trying fallback...")
 
@@ -424,19 +512,26 @@ def add_source(course_id, kind, title, url, text):
     if len(text) < 40:
         return None
     chunks = chunk_text(text)
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute(
+    sid = q(
         "INSERT INTO sources(course_id,kind,title,url) VALUES (?,?,?,?)",
         (course_id, kind, title, url),
+        returning_id=True,
     )
-    sid = cur.lastrowid
-    for c in chunks:
-        cur.execute("INSERT INTO chunks(course_id,source_id,text) VALUES (?,?,?)", (course_id, sid, c))
-        cur.execute(
-            "INSERT INTO chunks_fts(rowid,text,course_id,source_id) VALUES (?,?,?,?)",
-            (cur.lastrowid, c, course_id, sid),
-        )
+    conn = get_db()
+    if IS_PG:
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO chunks(course_id,source_id,text) VALUES (%s,%s,%s)",
+                [(course_id, sid, c) for c in chunks],
+            )
+    else:
+        cur = conn.cursor()
+        for c in chunks:
+            cur.execute("INSERT INTO chunks(course_id,source_id,text) VALUES (?,?,?)", (course_id, sid, c))
+            cur.execute(
+                "INSERT INTO chunks_fts(rowid,text,course_id,source_id) VALUES (?,?,?,?)",
+                (cur.lastrowid, c, course_id, sid),
+            )
     conn.commit()
     return sid
 
@@ -621,8 +716,9 @@ def _save_cached_research(topic, year, level, sources_list, outline=None):
     if not key or not sources_list:
         return
     q(
-        "INSERT OR REPLACE INTO research_cache(topic_key,year,level,sources_json,outline_json,updated) "
-        "VALUES (?,?,?,?,?,?)",
+        "INSERT INTO research_cache(topic_key,year,level,sources_json,outline_json,updated) "
+        "VALUES (?,?,?,?,?,?) ON CONFLICT(topic_key,year,level) DO UPDATE SET "
+        "sources_json=excluded.sources_json, outline_json=excluded.outline_json, updated=excluded.updated",
         (
             key,
             year,
@@ -674,7 +770,7 @@ def research_web(course_id, topic, level, goal, year="adult"):
     return store_web_items(course_id, items)
 
 
-# ----------------------------------------------------------------------------- retrieval (SQLite FTS5 BM25)
+# ----------------------------------------------------------------------------- retrieval (PostgreSQL tsvector or SQLite FTS5)
 STOP = set("the a an of and or to in is are was were be for on with as by at from that this it its into".split())
 
 
@@ -682,14 +778,24 @@ def retrieve(course_id, query, k=6):
     terms = [w for w in re.findall(r"[a-z0-9]+", query.lower()) if w not in STOP][:12]
     rows = []
     if terms:
-        match_expr = " OR ".join(f'"{t}"' for t in terms)
-        rows = q(
-            "SELECT chunks_fts.text, s.title, s.id AS sid "
-            "FROM chunks_fts JOIN sources s ON s.id = chunks_fts.source_id "
-            "WHERE chunks_fts MATCH ? AND chunks_fts.course_id = ? "
-            "ORDER BY bm25(chunks_fts) LIMIT ?",
-            (match_expr, course_id, k),
-        )
+        if IS_PG:
+            tsq = " | ".join(terms)
+            rows = q(
+                "SELECT c.text, s.title, s.id AS sid "
+                "FROM chunks c JOIN sources s ON s.id = c.source_id "
+                "WHERE c.course_id = ? AND c.tsv @@ to_tsquery('english', ?) "
+                "ORDER BY ts_rank_cd(c.tsv, to_tsquery('english', ?)) DESC LIMIT ?",
+                (course_id, tsq, tsq, k),
+            )
+        else:
+            match_expr = " OR ".join(f'"{t}"' for t in terms)
+            rows = q(
+                "SELECT chunks_fts.text, s.title, s.id AS sid "
+                "FROM chunks_fts JOIN sources s ON s.id = chunks_fts.source_id "
+                "WHERE chunks_fts MATCH ? AND chunks_fts.course_id = ? "
+                "ORDER BY bm25(chunks_fts) LIMIT ?",
+                (match_expr, course_id, k),
+            )
     if not rows:
         rows = q(
             "SELECT c.text, s.title, s.id AS sid "
@@ -785,7 +891,8 @@ def gen_lesson(course_id, unit, idx, force=False):
         )
         data["title"] = l["title"]
         q(
-            "INSERT OR REPLACE INTO lessons(course_id,unit,idx,content) VALUES (?,?,?,?)",
+            "INSERT INTO lessons(course_id,unit,idx,content) VALUES (?,?,?,?) "
+            "ON CONFLICT(course_id,unit,idx) DO UPDATE SET content=excluded.content",
             (course_id, unit, idx, json.dumps(data)),
             commit=True,
         )
@@ -809,6 +916,9 @@ def _prefetch_lesson_bg(course_id, unit, idx):
             gen_lesson(course_id, unit, idx, force=False)
         except Exception as e:
             print(f"prefetch skipped ({course_id}, {unit}, {idx}):", e)
+        finally:
+            if IS_PG:
+                _close_thread_db()
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -822,6 +932,13 @@ def _next_lesson_coords(outline, unit, idx):
     if unit + 1 < len(units) and units[unit + 1].get("lessons"):
         return unit + 1, 0
     return None
+
+
+def _purge_course(cid):
+    tables = ("sources", "chunks", "lessons", "concepts") if IS_PG else ("sources", "chunks", "chunks_fts", "lessons", "concepts")
+    for t in tables:
+        q(f"DELETE FROM {t} WHERE course_id=?", (cid,), commit=True)
+    q("DELETE FROM courses WHERE id=?", (cid,), commit=True)
 
 
 # ----------------------------------------------------------------------------- API
@@ -845,13 +962,24 @@ def stats():
     return jsonify(xp=s["xp"], streak=streak)
 
 
+@app.route("/api/me", methods=["DELETE"])
+def delete_me():
+    for r in q("SELECT id FROM courses WHERE owner=?", (g.uid,)):
+        _purge_course(r["id"])
+    q("DELETE FROM usage WHERE k=?", (g.uid,), commit=True)
+    q("DELETE FROM users WHERE uid=?", (g.uid,), commit=True)
+    resp = jsonify(ok=True)
+    resp.delete_cookie("lid")
+    return resp
+
+
 @app.route("/api/courses", methods=["GET"])
 def list_courses():
     out = []
     for c in q("SELECT * FROM courses WHERE owner=? ORDER BY id DESC", (g.uid,)):
         o = json.loads(c["outline"])
         total = sum(len(u["lessons"]) for u in o["units"])
-        done = q("SELECT COUNT(*) n FROM lessons WHERE course_id=? AND completed=1", (c["id"],), one=True)["n"]
+        done = q("SELECT COUNT(*) AS n FROM lessons WHERE course_id=? AND completed=1", (c["id"],), one=True)["n"]
         yr = c["year"] or "adult"
         out.append(dict(id=c["id"], title=o["title"], topic=c["topic"], level=c["level"],
                         year=yr, year_label=year_info(yr)[0], total=total, done=done))
@@ -871,7 +999,7 @@ def create_course():
         return jsonify(error="Give a topic or upload study material."), 400
     if not topic:
         topic = files[0].filename.rsplit(".", 1)[0]
-    if q("SELECT COUNT(*) n FROM courses WHERE owner=?", (g.uid,), one=True)["n"] >= MAX_COURSES:
+    if q("SELECT COUNT(*) AS n FROM courses WHERE owner=?", (g.uid,), one=True)["n"] >= MAX_COURSES:
         return jsonify(error=f"You can keep up to {MAX_COURSES} courses. Delete one to make room."), 400
     if over_limit("course"):
         return too_many()
@@ -882,7 +1010,7 @@ def create_course():
     cid = q(
         "INSERT INTO courses(topic,level,year,goal,outline,created,owner) VALUES (?,?,?,?,?,?,?)",
         (topic[:200], level, year, goal[:300], "{}", datetime.datetime.now().isoformat(), g.uid),
-        commit=True,
+        returning_id=True,
     )
 
     try:
@@ -907,14 +1035,12 @@ def create_course():
             if use_web and not cached_web_items:
                 web_fut = pool.submit(gather_web_research, topic, level, goal, year)
 
-            # Collect parsed files
             for fname, fut in file_tasks:
                 try:
                     add_source(cid, "upload", fname, None, fut.result())
                 except Exception as e:
                     print("file failed:", fname, e)
 
-            # Collect fetched URLs
             for u, fut in url_tasks:
                 try:
                     t, text = fut.result()
@@ -922,7 +1048,6 @@ def create_course():
                 except Exception as e:
                     print("url failed:", u, e)
 
-            # Collect web research (cached or fresh)
             web_items = cached_web_items
             if web_fut is not None:
                 web_items = web_fut.result()
@@ -935,7 +1060,6 @@ def create_course():
         outline = build_outline(cid, topic, level, goal, year)
         q("UPDATE courses SET outline=? WHERE id=?", (json.dumps(outline), cid), commit=True)
 
-        # Save to shared cache when web research succeeded
         if use_web and web_items:
             _save_cached_research(
                 topic,
@@ -945,12 +1069,9 @@ def create_course():
                 outline if (not files and not urls and not goal) else cached_outline,
             )
 
-        # Pre-generate Unit 1, Lesson 1 in the background so clicking Start is instant
         _prefetch_lesson_bg(cid, 0, 0)
     except Exception as e:
-        for t in ("sources", "chunks", "chunks_fts", "lessons", "concepts"):
-            q(f"DELETE FROM {t} WHERE course_id=?", (cid,), commit=True)
-        q("DELETE FROM courses WHERE id=?", (cid,), commit=True)
+        _purge_course(cid)
         return jsonify(error=str(e)), 500
     return jsonify(id=cid, cached=False)
 
@@ -980,9 +1101,7 @@ def get_course(cid):
 
 @app.route("/api/courses/<int:cid>", methods=["DELETE"])
 def delete_course(cid):
-    for t in ("sources", "chunks", "chunks_fts", "lessons", "concepts"):
-        q(f"DELETE FROM {t} WHERE course_id=?", (cid,), commit=True)
-    q("DELETE FROM courses WHERE id=?", (cid,), commit=True)
+    _purge_course(cid)
     return jsonify(ok=True)
 
 
@@ -1033,7 +1152,6 @@ def more_sources(cid):
             except Exception as e:
                 return jsonify(error=f"Added {n} source(s), but rebuilding the course path failed: {e}"), 500
         else:
-            # Clear uncompleted cached lessons (including pre-fetched ones) so they regenerate using the new material
             q("DELETE FROM lessons WHERE course_id=? AND completed=0", (cid,), commit=True)
             outline = json.loads(c["outline"])
             done_set = {
@@ -1060,7 +1178,6 @@ def get_lesson(cid, unit, idx):
         return too_many()
     try:
         data = json.loads(row["content"]) if has_cached else gen_lesson(cid, unit, idx)
-        # Warm up the following lesson in the background while the learner studies this one
         c = q("SELECT outline FROM courses WHERE id=?", (cid,), one=True)
         if c:
             nxt = _next_lesson_coords(json.loads(c["outline"]), unit, idx)
@@ -1087,30 +1204,33 @@ def result(cid):
     d = request.json
     today = datetime.date.today()
     conn = get_db()
+    best_fn = "GREATEST" if IS_PG else "MAX"
     for r in d.get("results", []):
         col = "correct" if r["correct"] else "wrong"
         conn.execute(
-            f"INSERT INTO concepts(course_id,name,{col},last) VALUES (?,?,1,?) "
-            f"ON CONFLICT(course_id,name) DO UPDATE SET {col}={col}+1, last=excluded.last",
+            _sql(
+                f"INSERT INTO concepts(course_id,name,{col},last) VALUES (?,?,1,?) "
+                f"ON CONFLICT(course_id,name) DO UPDATE SET {col}=concepts.{col}+1, last=excluded.last"
+            ),
             (cid, r["concept"], today.isoformat()),
         )
     if d.get("kind") == "lesson":
         pct = int(d.get("score", 0))
         conn.execute(
-            "INSERT OR IGNORE INTO lessons(course_id,unit,idx,content) VALUES (?,?,?,'{}')",
+            _sql("INSERT INTO lessons(course_id,unit,idx,content) VALUES (?,?,?,'{}') ON CONFLICT DO NOTHING"),
             (cid, d["unit"], d["idx"]),
         )
         conn.execute(
-            "UPDATE lessons SET completed=1, best=MAX(best, ?) WHERE course_id=? AND unit=? AND idx=?",
+            _sql(f"UPDATE lessons SET completed=1, best={best_fn}(best, ?) WHERE course_id=? AND unit=? AND idx=?"),
             (pct, cid, d["unit"], d["idx"]),
         )
-    s = conn.execute("SELECT * FROM users WHERE uid=?", (g.uid,)).fetchone()
+    s = conn.execute(_sql("SELECT * FROM users WHERE uid=?"), (g.uid,)).fetchone()
     streak = s["streak"]
     if s["last_day"] != today.isoformat():
         yday = (today - datetime.timedelta(days=1)).isoformat()
         streak = streak + 1 if s["last_day"] == yday else 1
     conn.execute(
-        "UPDATE users SET xp=xp+?, streak=?, last_day=? WHERE uid=?",
+        _sql("UPDATE users SET xp=xp+?, streak=?, last_day=? WHERE uid=?"),
         (max(0, min(int(d.get("xp", 0)), 300)), streak, today.isoformat(), g.uid),
     )
     conn.commit()

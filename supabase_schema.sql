@@ -1,0 +1,89 @@
+-- LearnIt schema for Supabase (PostgreSQL)
+-- app.py creates these tables automatically on startup when DATABASE_URL is set,
+-- or you can paste and run this file in Supabase -> SQL Editor.
+
+CREATE TABLE IF NOT EXISTS courses(
+  id SERIAL PRIMARY KEY,
+  topic TEXT,
+  level TEXT,
+  year TEXT DEFAULT 'adult',
+  goal TEXT,
+  outline TEXT,
+  created TEXT,
+  owner TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sources(
+  id SERIAL PRIMARY KEY,
+  course_id INT,
+  kind TEXT,
+  title TEXT,
+  url TEXT
+);
+
+CREATE TABLE IF NOT EXISTS chunks(
+  id SERIAL PRIMARY KEY,
+  course_id INT,
+  source_id INT,
+  text TEXT,
+  tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', coalesce(text, ''))) STORED
+);
+
+CREATE TABLE IF NOT EXISTS lessons(
+  course_id INT,
+  unit INT,
+  idx INT,
+  content TEXT,
+  completed INT DEFAULT 0,
+  best INT DEFAULT 0,
+  PRIMARY KEY(course_id, unit, idx)
+);
+
+CREATE TABLE IF NOT EXISTS concepts(
+  course_id INT,
+  name TEXT,
+  correct INT DEFAULT 0,
+  wrong INT DEFAULT 0,
+  last TEXT,
+  PRIMARY KEY(course_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS stats(
+  id INT PRIMARY KEY CHECK (id = 1),
+  xp INT DEFAULT 0,
+  streak INT DEFAULT 0,
+  last_day TEXT
+);
+INSERT INTO stats(id) VALUES (1) ON CONFLICT DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS users(
+  uid TEXT PRIMARY KEY,
+  xp INT DEFAULT 0,
+  streak INT DEFAULT 0,
+  last_day TEXT
+);
+
+CREATE TABLE IF NOT EXISTS usage(
+  k TEXT,
+  day TEXT,
+  kind TEXT,
+  n INT DEFAULT 0,
+  PRIMARY KEY(k, day, kind)
+);
+
+CREATE TABLE IF NOT EXISTS research_cache(
+  topic_key TEXT,
+  year TEXT,
+  level TEXT,
+  sources_json TEXT,
+  outline_json TEXT,
+  updated TEXT,
+  PRIMARY KEY(topic_key, year, level)
+);
+
+CREATE INDEX IF NOT EXISTS idx_courses_owner ON courses(owner);
+CREATE INDEX IF NOT EXISTS idx_sources_course ON sources(course_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_course ON chunks(course_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_tsv ON chunks USING GIN(tsv);
+CREATE INDEX IF NOT EXISTS idx_lessons_course ON lessons(course_id);
+CREATE INDEX IF NOT EXISTS idx_concepts_course ON concepts(course_id);

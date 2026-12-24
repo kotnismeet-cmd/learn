@@ -87,3 +87,20 @@ CREATE INDEX IF NOT EXISTS idx_chunks_course ON chunks(course_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_tsv ON chunks USING GIN(tsv);
 CREATE INDEX IF NOT EXISTS idx_lessons_course ON lessons(course_id);
 CREATE INDEX IF NOT EXISTS idx_concepts_course ON concepts(course_id);
+CREATE TABLE IF NOT EXISTS accounts(
+  id SERIAL PRIMARY KEY,
+  uid TEXT UNIQUE NOT NULL,
+  email TEXT UNIQUE NOT NULL,
+  name TEXT DEFAULT '',
+  pw_hash TEXT NOT NULL,
+  created TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sessions(
+  token TEXT PRIMARY KEY,
+  uid TEXT NOT NULL,
+  created TEXT,
+  expires TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_uid ON sessions(uid);

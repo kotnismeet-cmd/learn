@@ -28,7 +28,7 @@ Open http://127.0.0.1:5000
 - If the web search tool isn't enabled on your API account, the app falls back to Wikipedia plus your own material.
 
 ## Running it publicly
-- **Separate data per visitor:** each browser gets a private random id (cookie). Courses, XP and streaks belong to it, and other visitors cannot open or delete them.
+- **Accounts & cross-device sync:** users can create an account (email + password, securely hashed) and sign in from any device to access their courses, XP, streaks, and mastery. Guest progress created before signing in is automatically merged into the account.
 - **Daily limits** protect your API budget: `LIMIT_COURSES_PER_DAY` (3), `LIMIT_LESSONS_PER_DAY` (40), `LIMIT_QUIZZES_PER_DAY` (15), `LIMIT_CHAT_PER_DAY` (60), `LIMIT_SOURCES_PER_DAY` (10), `MAX_COURSES_PER_USER` (10).
 - **Speed & upload tuning:** `GEMINI_MODEL` (`gemini-3.5-flash-lite`), `GEMINI_FALLBACK_MODELS` (`gemini-3.8-flash,gemini-4-hydrogen`), `MAX_CONCURRENT_AI` (4), `PREFETCH_LESSONS` (`true`), `CACHE_TTL_DAYS` (14), `MAX_UPLOAD_MB` (50), `MAX_FILES_PER_UPLOAD` (15), `MAX_CHARS_PER_FILE` (250000).
 - **Safe URLs:** pasted links to internal or private addresses are refused.

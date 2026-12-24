@@ -17,6 +17,7 @@ import json
 import os
 import random
 import re
+import secrets
 import socket
 import sqlite3
 import threading
@@ -31,6 +32,7 @@ from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
 from flask import Flask, g, jsonify, request, send_from_directory
 from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import check_password_hash, generate_password_hash
 
 try:
     from dotenv import load_dotenv
@@ -112,7 +114,13 @@ CREATE INDEX IF NOT EXISTS idx_courses_owner ON courses(owner);
 CREATE INDEX IF NOT EXISTS idx_sources_course ON sources(course_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_course ON chunks(course_id);
 CREATE INDEX IF NOT EXISTS idx_lessons_course ON lessons(course_id);
+CREATE TABLE IF NOT EXISTS accounts(
+  id INTEGER PRIMARY KEY, uid TEXT UNIQUE NOT NULL, email TEXT UNIQUE NOT NULL,
+  name TEXT DEFAULT '', pw_hash TEXT NOT NULL, created TEXT);
+CREATE TABLE IF NOT EXISTS sessions(
+  token TEXT PRIMARY KEY, uid TEXT NOT NULL, created TEXT, expires TEXT);
 CREATE INDEX IF NOT EXISTS idx_concepts_course ON concepts(course_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_uid ON sessions(uid);
 """
 
 SCHEMA_PG = """
@@ -145,7 +153,13 @@ CREATE INDEX IF NOT EXISTS idx_sources_course ON sources(course_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_course ON chunks(course_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_tsv ON chunks USING GIN(tsv);
 CREATE INDEX IF NOT EXISTS idx_lessons_course ON lessons(course_id);
+CREATE TABLE IF NOT EXISTS accounts(
+  id SERIAL PRIMARY KEY, uid TEXT UNIQUE NOT NULL, email TEXT UNIQUE NOT NULL,
+  name TEXT DEFAULT '', pw_hash TEXT NOT NULL, created TEXT);
+CREATE TABLE IF NOT EXISTS sessions(
+  token TEXT PRIMARY KEY, uid TEXT NOT NULL, created TEXT, expires TEXT);
 CREATE INDEX IF NOT EXISTS idx_concepts_course ON concepts(course_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_uid ON sessions(uid);
 """
 
 _db_local = threading.local()
@@ -253,19 +267,95 @@ LIMITS = {"course": int(os.getenv("LIMIT_COURSES_PER_DAY", 3)),
           "lesson": int(os.getenv("LIMIT_LESSONS_PER_DAY", 40)),
           "quiz": int(os.getenv("LIMIT_QUIZZES_PER_DAY", 15)),
           "chat": int(os.getenv("LIMIT_CHAT_PER_DAY", 60)),
-          "source": int(os.getenv("LIMIT_SOURCES_PER_DAY", 10))}
+          "source": int(os.getenv("LIMIT_SOURCES_PER_DAY", 10)), "auth": int(os.getenv("LIMIT_AUTH_PER_DAY", 40))}
 MAX_COURSES = int(os.getenv("MAX_COURSES_PER_USER", 10))
 _last_usage_prune = ""
+
+
+SESSION_DAYS = int(os.getenv("SESSION_DAYS", 30))
+
+
+def _create_session(uid):
+    token = secrets.token_hex(32)
+    now = datetime.datetime.utcnow()
+    expires = (now + datetime.timedelta(days=SESSION_DAYS)).isoformat()
+    q("DELETE FROM sessions WHERE expires < ?", (now.isoformat(),), commit=True)
+    q(
+        "INSERT INTO sessions(token,uid,created,expires) VALUES (?,?,?,?)",
+        (token, uid, now.isoformat(), expires),
+        commit=True,
+    )
+    return token
+
+
+def _set_session_cookie(resp, token):
+    resp.set_cookie(
+        "lsid",
+        token,
+        max_age=60 * 60 * 24 * SESSION_DAYS,
+        httponly=True,
+        samesite="Lax",
+        secure=request.is_secure,
+    )
+
+
+def _merge_guest_into_account(guest_uid, account_uid):
+    """Move any courses & XP created as a guest on this device into the signed-in account."""
+    if not guest_uid or guest_uid == account_uid:
+        return 0
+    # Never merge if guest_uid actually belongs to another registered account
+    if q("SELECT 1 FROM accounts WHERE uid=?", (guest_uid,), one=True):
+        return 0
+    moved = q("SELECT COUNT(*) AS n FROM courses WHERE owner=?", (guest_uid,), one=True)["n"]
+    guest_user = q("SELECT * FROM users WHERE uid=?", (guest_uid,), one=True)
+    acct_user = q("SELECT * FROM users WHERE uid=?", (account_uid,), one=True)
+    if moved:
+        q("UPDATE courses SET owner=? WHERE owner=?", (account_uid, guest_uid), commit=True)
+    if guest_user and acct_user:
+        new_xp = (acct_user["xp"] or 0) + (guest_user["xp"] or 0)
+        new_streak = max(acct_user["streak"] or 0, guest_user["streak"] or 0)
+        last_days = [d for d in (acct_user["last_day"], guest_user["last_day"]) if d]
+        new_last = max(last_days) if last_days else None
+        q(
+            "UPDATE users SET xp=?, streak=?, last_day=? WHERE uid=?",
+            (new_xp, new_streak, new_last, account_uid),
+            commit=True,
+        )
+        q("DELETE FROM users WHERE uid=?", (guest_uid,), commit=True)
+    return moved
 
 
 @app.before_request
 def identify():
     if not request.path.startswith("/api"):
         return None
-    g.uid = request.cookies.get("lid", "")
+    g.account = None
     g.new_uid = False
-    if not re.fullmatch(r"[0-9a-f]{32}", g.uid):
-        g.uid, g.new_uid = uuid.uuid4().hex, True
+    g.guest_uid = request.cookies.get("lid", "")
+    if not re.fullmatch(r"[0-9a-f]{32}", g.guest_uid):
+        g.guest_uid = ""
+
+    token = request.cookies.get("lsid", "")
+    if re.fullmatch(r"[0-9a-f]{64}", token):
+        row = q(
+            "SELECT a.uid, a.email, a.name, s.expires "
+            "FROM sessions s JOIN accounts a ON a.uid = s.uid WHERE s.token=?",
+            (token,),
+            one=True,
+        )
+        if row and row["expires"] > datetime.datetime.utcnow().isoformat():
+            g.uid = row["uid"]
+            g.account = dict(email=row["email"], name=row["name"] or row["email"].split("@")[0])
+        else:
+            q("DELETE FROM sessions WHERE token=?", (token,), commit=True)
+
+    if g.account is None:
+        if g.guest_uid:
+            g.uid = g.guest_uid
+        else:
+            g.uid, g.new_uid = uuid.uuid4().hex, True
+            g.guest_uid = g.uid
+
     if g.new_uid or not q("SELECT 1 FROM users WHERE uid=?", (g.uid,), one=True):
         q("INSERT INTO users(uid) VALUES (?) ON CONFLICT DO NOTHING", (g.uid,), commit=True)
     cid = (request.view_args or {}).get("cid")
@@ -962,13 +1052,91 @@ def stats():
     return jsonify(xp=s["xp"], streak=streak)
 
 
+@app.route("/api/auth/me")
+def auth_me():
+    return jsonify(signed_in=bool(g.account), user=g.account)
+
+
+@app.route("/api/auth/register", methods=["POST"])
+def auth_register():
+    if over_limit("auth"):
+        return too_many()
+    d = request.json or {}
+    email = str(d.get("email", "")).strip().lower()
+    password = str(d.get("password", ""))
+    name = str(d.get("name", "")).strip()[:80]
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(email) > 200:
+        return jsonify(error="Enter a valid email address."), 400
+    if len(password) < 6:
+        return jsonify(error="Password must be at least 6 characters."), 400
+    if len(password) > 128:
+        return jsonify(error="Password is too long."), 400
+    if q("SELECT 1 FROM accounts WHERE email=?", (email,), one=True):
+        return jsonify(error="An account with that email already exists. Try signing in."), 409
+
+    # Reuse current guest uid if it has not been linked to another account, so existing courses stay attached
+    guest_uid = g.guest_uid
+    if guest_uid and not q("SELECT 1 FROM accounts WHERE uid=?", (guest_uid,), one=True):
+        uid = guest_uid
+    else:
+        uid = uuid.uuid4().hex
+        q("INSERT INTO users(uid) VALUES (?) ON CONFLICT DO NOTHING", (uid,), commit=True)
+
+    pw_hash = generate_password_hash(password)
+    display = name or email.split("@")[0]
+    q(
+        "INSERT INTO accounts(uid,email,name,pw_hash,created) VALUES (?,?,?,?,?)",
+        (uid, email, display, pw_hash, datetime.datetime.utcnow().isoformat()),
+        commit=True,
+    )
+    token = _create_session(uid)
+    resp = jsonify(ok=True, user=dict(email=email, name=display))
+    _set_session_cookie(resp, token)
+    return resp
+
+
+@app.route("/api/auth/login", methods=["POST"])
+def auth_login():
+    if over_limit("auth"):
+        return too_many()
+    d = request.json or {}
+    email = str(d.get("email", "")).strip().lower()
+    password = str(d.get("password", ""))
+    if not email or not password:
+        return jsonify(error="Enter your email and password."), 400
+    acct = q("SELECT * FROM accounts WHERE email=?", (email,), one=True)
+    if not acct or not check_password_hash(acct["pw_hash"], password):
+        return jsonify(error="Incorrect email or password."), 401
+
+    merged = _merge_guest_into_account(g.guest_uid, acct["uid"])
+    token = _create_session(acct["uid"])
+    display = acct["name"] or acct["email"].split("@")[0]
+    resp = jsonify(ok=True, user=dict(email=acct["email"], name=display), merged=merged)
+    _set_session_cookie(resp, token)
+    return resp
+
+
+@app.route("/api/auth/logout", methods=["POST"])
+def auth_logout():
+    token = request.cookies.get("lsid", "")
+    if token:
+        q("DELETE FROM sessions WHERE token=?", (token,), commit=True)
+    resp = jsonify(ok=True)
+    resp.delete_cookie("lsid")
+    resp.delete_cookie("lid")
+    return resp
+
+
 @app.route("/api/me", methods=["DELETE"])
 def delete_me():
     for r in q("SELECT id FROM courses WHERE owner=?", (g.uid,)):
         _purge_course(r["id"])
     q("DELETE FROM usage WHERE k=?", (g.uid,), commit=True)
+    q("DELETE FROM sessions WHERE uid=?", (g.uid,), commit=True)
+    q("DELETE FROM accounts WHERE uid=?", (g.uid,), commit=True)
     q("DELETE FROM users WHERE uid=?", (g.uid,), commit=True)
     resp = jsonify(ok=True)
+    resp.delete_cookie("lsid")
     resp.delete_cookie("lid")
     return resp
 

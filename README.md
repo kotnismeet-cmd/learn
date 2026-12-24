@@ -4,7 +4,7 @@ A fast, Duolingo-style adaptive learning app powered by Gemini. Give it a topic,
 
 ## Features
 - **Year-aware learning**: Select your school year ("Which year are you in?") from Grades 1–2 through University/Adult. Primary grades automatically use Simple English Wikipedia first and keep explanations, vocabulary, and quizzes scoped strictly to that grade.
-- **Fast parallel ingestion & caching**: Files (PDF/DOCX/PPTX/TXT/MD/CSV), URLs, batched Wikipedia lookups, and Gemini web search all run in parallel. Shared caching makes repeat topics load almost instantly, and background pre-fetching prepares your next lesson ahead of time.
+- **Fast parallel ingestion & caching**: Files (PDF (including scanned PDFs), DOCX, PPTX, Photos/Images (PNG/JPG/WEBP), TXT, MD, CSV), URLs, batched Wikipedia lookups, and Gemini web search all run in parallel. Shared caching makes repeat topics load almost instantly, and background pre-fetching prepares your next lesson ahead of time.
 - **Duolingo-style path**: units and lessons that unlock in order, teaching cards, then 8-10 exercises (multiple choice, true/false, fill-in, ordering, matching), XP and a daily streak. Missed questions come back at the end of the lesson.
 - **Mastery quizzes**: freshly generated each time, weighted toward the concepts you keep missing.
 - **Mastery map**: per-concept accuracy so you can see weak spots.
@@ -40,3 +40,12 @@ Render's free tier resets local disk storage whenever the app sleeps or redeploy
 2. Click **Connect** -> **Connection string** -> choose **Transaction pooler** (or **Session pooler** — both are IPv4-compatible with Render) and copy the `postgresql://...` URI (replace `[YOUR-PASSWORD]` with your database password).
 3. In Render -> **Environment**, add `DATABASE_URL` with that URI and redeploy.
 4. `app.py` automatically creates all PostgreSQL tables and full-text search (`tsvector` + GIN) indexes on startup (the raw SQL is also included in `supabase_schema.sql`).
+
+## New in v8
+- **Spaced-repetition Daily Revision (`/revise`) & Problem Reports (`/report`)**: Missed concepts return tomorrow; mastered ones space out to 1, 3, 7, 14, and 30 days.
+- **Photo & Scanned PDF OCR**: Upload phone photos of notes/textbooks or scanned PDFs — Gemini Vision extracts the study text automatically.
+- **Read-Aloud Audio**: Built-in browser speech button ("🔊 Listen") on every teaching card, exercise, and flashcard.
+- **Math (KaTeX) & Code Formatting**: Formulas (`$...$`, `$$...$$`) and code blocks render cleanly across lessons, flashcards, cheat sheets, and tutor chat.
+- **Flashcards & Printable Cheat Sheet**: Dedicated **Cards** tab with flip cards and a 1-click printable summary sheet.
+- **Shareable Course Links**: Click **Share course** to copy a link so classmates can clone the course instantly without re-running Gemini.
+- **Password Reset**: Self-service "Forgot password?" flow supporting Resend (`RESEND_API_KEY`) or SMTP (`SMTP_HOST`).

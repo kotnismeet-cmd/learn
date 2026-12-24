@@ -1,5 +1,5 @@
 -- LearnIt schema for Supabase (PostgreSQL)
--- app.py creates these tables automatically on startup when DATABASE_URL is set,
+-- app.py creates/migrates these tables automatically on startup when DATABASE_URL is set,
 -- or you can paste and run this file in Supabase -> SQL Editor.
 
 CREATE TABLE IF NOT EXISTS courses(
@@ -10,7 +10,8 @@ CREATE TABLE IF NOT EXISTS courses(
   goal TEXT,
   outline TEXT,
   created TEXT,
-  owner TEXT
+  owner TEXT,
+  share_code TEXT UNIQUE
 );
 
 CREATE TABLE IF NOT EXISTS sources(
@@ -45,7 +46,25 @@ CREATE TABLE IF NOT EXISTS concepts(
   correct INT DEFAULT 0,
   wrong INT DEFAULT 0,
   last TEXT,
+  stage INT DEFAULT 0,
+  due TEXT,
   PRIMARY KEY(course_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS flashcards(
+  course_id INT PRIMARY KEY,
+  content TEXT,
+  updated TEXT
+);
+
+CREATE TABLE IF NOT EXISTS reports(
+  id SERIAL PRIMARY KEY,
+  course_id INT,
+  uid TEXT,
+  question TEXT,
+  ref TEXT,
+  reason TEXT,
+  created TEXT
 );
 
 CREATE TABLE IF NOT EXISTS stats(
@@ -81,12 +100,6 @@ CREATE TABLE IF NOT EXISTS research_cache(
   PRIMARY KEY(topic_key, year, level)
 );
 
-CREATE INDEX IF NOT EXISTS idx_courses_owner ON courses(owner);
-CREATE INDEX IF NOT EXISTS idx_sources_course ON sources(course_id);
-CREATE INDEX IF NOT EXISTS idx_chunks_course ON chunks(course_id);
-CREATE INDEX IF NOT EXISTS idx_chunks_tsv ON chunks USING GIN(tsv);
-CREATE INDEX IF NOT EXISTS idx_lessons_course ON lessons(course_id);
-CREATE INDEX IF NOT EXISTS idx_concepts_course ON concepts(course_id);
 CREATE TABLE IF NOT EXISTS accounts(
   id SERIAL PRIMARY KEY,
   uid TEXT UNIQUE NOT NULL,
@@ -103,4 +116,18 @@ CREATE TABLE IF NOT EXISTS sessions(
   expires TEXT
 );
 
+CREATE TABLE IF NOT EXISTS reset_tokens(
+  token TEXT PRIMARY KEY,
+  uid TEXT NOT NULL,
+  email TEXT NOT NULL,
+  expires TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_courses_owner ON courses(owner);
+CREATE INDEX IF NOT EXISTS idx_courses_share ON courses(share_code);
+CREATE INDEX IF NOT EXISTS idx_sources_course ON sources(course_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_course ON chunks(course_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_tsv ON chunks USING GIN(tsv);
+CREATE INDEX IF NOT EXISTS idx_lessons_course ON lessons(course_id);
+CREATE INDEX IF NOT EXISTS idx_concepts_course ON concepts(course_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_uid ON sessions(uid);

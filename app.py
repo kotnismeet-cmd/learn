@@ -17,7 +17,9 @@ import json
 import os
 import random
 import re
+from email.message import EmailMessage
 import secrets
+import smtplib
 import socket
 import sqlite3
 import threading
@@ -87,7 +89,7 @@ def file_too_large(_):
 SCHEMA_SQLITE = """
 CREATE TABLE IF NOT EXISTS courses(
   id INTEGER PRIMARY KEY, topic TEXT, level TEXT, year TEXT DEFAULT 'adult',
-  goal TEXT, outline TEXT, created TEXT, owner TEXT);
+  goal TEXT, outline TEXT, created TEXT, owner TEXT, share_code TEXT);
 CREATE TABLE IF NOT EXISTS sources(
   id INTEGER PRIMARY KEY, course_id INT, kind TEXT, title TEXT, url TEXT);
 CREATE TABLE IF NOT EXISTS chunks(
@@ -99,7 +101,11 @@ CREATE TABLE IF NOT EXISTS lessons(
   PRIMARY KEY(course_id, unit, idx));
 CREATE TABLE IF NOT EXISTS concepts(
   course_id INT, name TEXT, correct INT DEFAULT 0, wrong INT DEFAULT 0, last TEXT,
-  PRIMARY KEY(course_id, name));
+  stage INT DEFAULT 0, due TEXT, PRIMARY KEY(course_id, name));
+CREATE TABLE IF NOT EXISTS flashcards(
+  course_id INT PRIMARY KEY, content TEXT, updated TEXT);
+CREATE TABLE IF NOT EXISTS reports(
+  id INTEGER PRIMARY KEY, course_id INT, uid TEXT, question TEXT, ref TEXT, reason TEXT, created TEXT);
 CREATE TABLE IF NOT EXISTS stats(
   id INTEGER PRIMARY KEY CHECK (id = 1), xp INT DEFAULT 0, streak INT DEFAULT 0, last_day TEXT);
 INSERT INTO stats(id) VALUES (1) ON CONFLICT DO NOTHING;
@@ -110,15 +116,18 @@ CREATE TABLE IF NOT EXISTS usage(
 CREATE TABLE IF NOT EXISTS research_cache(
   topic_key TEXT, year TEXT, level TEXT, sources_json TEXT, outline_json TEXT, updated TEXT,
   PRIMARY KEY(topic_key, year, level));
-CREATE INDEX IF NOT EXISTS idx_courses_owner ON courses(owner);
-CREATE INDEX IF NOT EXISTS idx_sources_course ON sources(course_id);
-CREATE INDEX IF NOT EXISTS idx_chunks_course ON chunks(course_id);
-CREATE INDEX IF NOT EXISTS idx_lessons_course ON lessons(course_id);
 CREATE TABLE IF NOT EXISTS accounts(
   id INTEGER PRIMARY KEY, uid TEXT UNIQUE NOT NULL, email TEXT UNIQUE NOT NULL,
   name TEXT DEFAULT '', pw_hash TEXT NOT NULL, created TEXT);
 CREATE TABLE IF NOT EXISTS sessions(
   token TEXT PRIMARY KEY, uid TEXT NOT NULL, created TEXT, expires TEXT);
+CREATE TABLE IF NOT EXISTS reset_tokens(
+  token TEXT PRIMARY KEY, uid TEXT NOT NULL, email TEXT NOT NULL, expires TEXT);
+CREATE INDEX IF NOT EXISTS idx_courses_owner ON courses(owner);
+CREATE INDEX IF NOT EXISTS idx_courses_share ON courses(share_code);
+CREATE INDEX IF NOT EXISTS idx_sources_course ON sources(course_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_course ON chunks(course_id);
+CREATE INDEX IF NOT EXISTS idx_lessons_course ON lessons(course_id);
 CREATE INDEX IF NOT EXISTS idx_concepts_course ON concepts(course_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_uid ON sessions(uid);
 """
@@ -126,7 +135,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_uid ON sessions(uid);
 SCHEMA_PG = """
 CREATE TABLE IF NOT EXISTS courses(
   id SERIAL PRIMARY KEY, topic TEXT, level TEXT, year TEXT DEFAULT 'adult',
-  goal TEXT, outline TEXT, created TEXT, owner TEXT);
+  goal TEXT, outline TEXT, created TEXT, owner TEXT, share_code TEXT UNIQUE);
 CREATE TABLE IF NOT EXISTS sources(
   id SERIAL PRIMARY KEY, course_id INT, kind TEXT, title TEXT, url TEXT);
 CREATE TABLE IF NOT EXISTS chunks(
@@ -137,7 +146,11 @@ CREATE TABLE IF NOT EXISTS lessons(
   PRIMARY KEY(course_id, unit, idx));
 CREATE TABLE IF NOT EXISTS concepts(
   course_id INT, name TEXT, correct INT DEFAULT 0, wrong INT DEFAULT 0, last TEXT,
-  PRIMARY KEY(course_id, name));
+  stage INT DEFAULT 0, due TEXT, PRIMARY KEY(course_id, name));
+CREATE TABLE IF NOT EXISTS flashcards(
+  course_id INT PRIMARY KEY, content TEXT, updated TEXT);
+CREATE TABLE IF NOT EXISTS reports(
+  id SERIAL PRIMARY KEY, course_id INT, uid TEXT, question TEXT, ref TEXT, reason TEXT, created TEXT);
 CREATE TABLE IF NOT EXISTS stats(
   id INT PRIMARY KEY CHECK (id = 1), xp INT DEFAULT 0, streak INT DEFAULT 0, last_day TEXT);
 INSERT INTO stats(id) VALUES (1) ON CONFLICT DO NOTHING;
@@ -148,16 +161,19 @@ CREATE TABLE IF NOT EXISTS usage(
 CREATE TABLE IF NOT EXISTS research_cache(
   topic_key TEXT, year TEXT, level TEXT, sources_json TEXT, outline_json TEXT, updated TEXT,
   PRIMARY KEY(topic_key, year, level));
-CREATE INDEX IF NOT EXISTS idx_courses_owner ON courses(owner);
-CREATE INDEX IF NOT EXISTS idx_sources_course ON sources(course_id);
-CREATE INDEX IF NOT EXISTS idx_chunks_course ON chunks(course_id);
-CREATE INDEX IF NOT EXISTS idx_chunks_tsv ON chunks USING GIN(tsv);
-CREATE INDEX IF NOT EXISTS idx_lessons_course ON lessons(course_id);
 CREATE TABLE IF NOT EXISTS accounts(
   id SERIAL PRIMARY KEY, uid TEXT UNIQUE NOT NULL, email TEXT UNIQUE NOT NULL,
   name TEXT DEFAULT '', pw_hash TEXT NOT NULL, created TEXT);
 CREATE TABLE IF NOT EXISTS sessions(
   token TEXT PRIMARY KEY, uid TEXT NOT NULL, created TEXT, expires TEXT);
+CREATE TABLE IF NOT EXISTS reset_tokens(
+  token TEXT PRIMARY KEY, uid TEXT NOT NULL, email TEXT NOT NULL, expires TEXT);
+CREATE INDEX IF NOT EXISTS idx_courses_owner ON courses(owner);
+CREATE INDEX IF NOT EXISTS idx_courses_share ON courses(share_code);
+CREATE INDEX IF NOT EXISTS idx_sources_course ON sources(course_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_course ON chunks(course_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_tsv ON chunks USING GIN(tsv);
+CREATE INDEX IF NOT EXISTS idx_lessons_course ON lessons(course_id);
 CREATE INDEX IF NOT EXISTS idx_concepts_course ON concepts(course_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_uid ON sessions(uid);
 """
@@ -243,13 +259,22 @@ def init_db():
                 conn.execute(s)
         conn.execute("ALTER TABLE courses ADD COLUMN IF NOT EXISTS owner TEXT")
         conn.execute("ALTER TABLE courses ADD COLUMN IF NOT EXISTS year TEXT DEFAULT 'adult'")
+        conn.execute("ALTER TABLE courses ADD COLUMN IF NOT EXISTS share_code TEXT")
+        conn.execute("ALTER TABLE concepts ADD COLUMN IF NOT EXISTS stage INT DEFAULT 0")
+        conn.execute("ALTER TABLE concepts ADD COLUMN IF NOT EXISTS due TEXT")
         conn.commit()
         return
 
     conn.executescript(SCHEMA_SQLITE)
-    for col in ("owner TEXT", "year TEXT DEFAULT 'adult'"):
+    for tbl, col in (
+        ("courses", "owner TEXT"),
+        ("courses", "year TEXT DEFAULT 'adult'"),
+        ("courses", "share_code TEXT"),
+        ("concepts", "stage INT DEFAULT 0"),
+        ("concepts", "due TEXT"),
+    ):
         try:
-            conn.execute(f"ALTER TABLE courses ADD COLUMN {col}")
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col}")
         except sqlite3.OperationalError:
             pass  # column already exists
     if conn.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()[0] == 0:
@@ -642,13 +667,58 @@ def _pptx_shape_texts(shapes):
             yield from _pptx_shape_texts(shape.shapes)
 
 
+IMAGE_MIMES = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+    "gif": "image/gif",
+}
+
+
+def _extract_with_vision(data, mime_type, label):
+    """Use Gemini Vision to transcribe photos of notes, diagrams, or scanned PDFs."""
+    if not data or len(data) > 15 * 1024 * 1024:
+        return ""
+    prompt = (
+        f"Transcribe and extract all educational study content from this {label}. "
+        "Include headings, bullet points, definitions, formulas (use $...$ for math), tables, "
+        "and brief text descriptions of any labeled diagrams or charts. Output clean plain text study notes only."
+    )
+    contents = [
+        types.Part.from_bytes(data=data, mime_type=mime_type),
+        types.Part.from_text(text=prompt),
+    ]
+    config = types.GenerateContentConfig(max_output_tokens=4000)
+    models_to_try = [MODEL] + [m for m in FALLBACK_MODELS if m != MODEL]
+    for model_name in models_to_try:
+        for attempt in range(2):
+            try:
+                with AI_SEMAPHORE:
+                    resp = client.models.generate_content(model=model_name, contents=contents, config=config)
+                return (resp.text or "").strip()[:MAX_CHARS_PER_FILE]
+            except Exception as e:
+                if not _is_transient(e):
+                    print("vision extract failed:", label, e)
+                    return ""
+                time.sleep((1.5 ** attempt) + random.uniform(0.2, 0.7))
+    return ""
+
+
 def extract_file(name, stream):
     if isinstance(stream, (bytes, bytearray)):
-        stream = io.BytesIO(stream)
+        raw = bytes(stream)
+        stream = io.BytesIO(raw)
+    else:
+        raw = None
     ext = name.lower().rsplit(".", 1)[-1] if "." in name else ""
+    if ext in IMAGE_MIMES:
+        img_bytes = raw if raw is not None else stream.read(16 * 1024 * 1024)
+        return _extract_with_vision(img_bytes, IMAGE_MIMES[ext], f"image ({name})")
     if ext == "pdf":
         from pypdf import PdfReader
-        reader = PdfReader(stream)
+        pdf_bytes = raw if raw is not None else stream.read()
+        reader = PdfReader(io.BytesIO(pdf_bytes))
         parts, total = [], 0
         for page in reader.pages:
             txt = page.extract_text() or ""
@@ -656,7 +726,13 @@ def extract_file(name, stream):
             total += len(txt)
             if total >= MAX_CHARS_PER_FILE:
                 break
-        return "\n\n".join(parts)[:MAX_CHARS_PER_FILE]
+        extracted = "\n\n".join(parts)[:MAX_CHARS_PER_FILE]
+        # Scanned / image-only PDF fallback via Gemini Vision
+        if len(extracted.strip()) < 80 and len(pdf_bytes) <= 15 * 1024 * 1024:
+            vision_txt = _extract_with_vision(pdf_bytes, "application/pdf", f"scanned PDF ({name})")
+            if len(vision_txt) > len(extracted.strip()):
+                return vision_txt
+        return extracted
     if ext == "docx":
         import docx
         d = docx.Document(stream)
@@ -1025,7 +1101,11 @@ def _next_lesson_coords(outline, unit, idx):
 
 
 def _purge_course(cid):
-    tables = ("sources", "chunks", "lessons", "concepts") if IS_PG else ("sources", "chunks", "chunks_fts", "lessons", "concepts")
+    tables = (
+        ("sources", "chunks", "lessons", "concepts", "flashcards", "reports")
+        if IS_PG
+        else ("sources", "chunks", "chunks_fts", "lessons", "concepts", "flashcards", "reports")
+    )
     for t in tables:
         q(f"DELETE FROM {t} WHERE course_id=?", (cid,), commit=True)
     q("DELETE FROM courses WHERE id=?", (cid,), commit=True)
@@ -1127,6 +1207,102 @@ def auth_logout():
     return resp
 
 
+@app.route("/healthz")
+def healthz():
+    return jsonify(ok=True, db="postgres" if IS_PG else "sqlite")
+
+
+def _send_reset_email(to_email, reset_url):
+    """Send password reset email via Resend API or SMTP. Returns True if sent, False if email isn't configured."""
+    resend_key = os.getenv("RESEND_API_KEY", "").strip()
+    mail_from = os.getenv("MAIL_FROM", "").strip() or "LearnIt <onboarding@resend.dev>"
+    subject = "Reset your LearnIt password"
+    text_body = (
+        f"Hi,\n\nWe received a request to reset your LearnIt password.\n"
+        f"Open this link within 1 hour to choose a new password:\n\n{reset_url}\n\n"
+        "If you didn't request this, you can safely ignore this email."
+    )
+    if resend_key:
+        r = HTTP.post(
+            "https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
+            json={"from": mail_from, "to": [to_email], "subject": subject, "text": text_body},
+            timeout=10,
+        )
+        r.raise_for_status()
+        return True
+
+    smtp_host = os.getenv("SMTP_HOST", "").strip()
+    if smtp_host:
+        smtp_port = int(os.getenv("SMTP_PORT", 587))
+        smtp_user = os.getenv("SMTP_USER", "").strip()
+        smtp_pass = os.getenv("SMTP_PASS", "").strip()
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = mail_from if "@" in mail_from else (smtp_user or "noreply@learnit.local")
+        msg["To"] = to_email
+        msg.set_content(text_body)
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as s:
+            s.starttls()
+            if smtp_user:
+                s.login(smtp_user, smtp_pass)
+            s.send_message(msg)
+        return True
+    return False
+
+
+@app.route("/api/auth/forgot", methods=["POST"])
+def auth_forgot():
+    if over_limit("auth"):
+        return too_many()
+    d = request.json or {}
+    email = str(d.get("email", "")).strip().lower()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        return jsonify(error="Enter a valid email address."), 400
+    acct = q("SELECT uid, email FROM accounts WHERE email=?", (email,), one=True)
+    if not acct:
+        # Don't reveal whether an email is registered
+        return jsonify(ok=True, message="If an account exists for that email, a reset link has been sent.")
+    token = secrets.token_urlsafe(32)
+    expires = (datetime.datetime.utcnow() + datetime.timedelta(hours=1)).isoformat()
+    q("DELETE FROM reset_tokens WHERE expires < ?", (datetime.datetime.utcnow().isoformat(),), commit=True)
+    q("INSERT INTO reset_tokens(token,uid,email,expires) VALUES (?,?,?,?)", (token, acct["uid"], email, expires), commit=True)
+    reset_url = request.url_root.rstrip("/") + "/#/reset/" + token
+    try:
+        sent = _send_reset_email(email, reset_url)
+    except Exception as e:
+        print("reset email failed:", e)
+        return jsonify(error="Could not send reset email right now. Please try again later."), 500
+    if not sent:
+        return jsonify(
+            error="Password reset emails are not configured on this server yet. Ask the site admin to set RESEND_API_KEY or SMTP_HOST."
+        ), 503
+    return jsonify(ok=True, message="If an account exists for that email, a reset link has been sent.")
+
+
+@app.route("/api/auth/reset", methods=["POST"])
+def auth_reset():
+    if over_limit("auth"):
+        return too_many()
+    d = request.json or {}
+    token = str(d.get("token", "")).strip()
+    password = str(d.get("password", ""))
+    if not token or len(password) < 6 or len(password) > 128:
+        return jsonify(error="Invalid reset link or password (must be at least 6 characters)."), 400
+    row = q("SELECT * FROM reset_tokens WHERE token=?", (token,), one=True)
+    if not row or row["expires"] < datetime.datetime.utcnow().isoformat():
+        return jsonify(error="This password reset link has expired. Request a new one."), 400
+    pw_hash = generate_password_hash(password)
+    q("UPDATE accounts SET pw_hash=? WHERE uid=?", (pw_hash, row["uid"]), commit=True)
+    q("DELETE FROM reset_tokens WHERE uid=?", (row["uid"],), commit=True)
+    q("DELETE FROM sessions WHERE uid=?", (row["uid"],), commit=True)
+    new_sess = _create_session(row["uid"])
+    acct = q("SELECT email, name FROM accounts WHERE uid=?", (row["uid"],), one=True)
+    resp = jsonify(ok=True, user=dict(email=acct["email"], name=acct["name"] or acct["email"].split("@")[0]))
+    _set_session_cookie(resp, new_sess)
+    return resp
+
+
 @app.route("/api/me", methods=["DELETE"])
 def delete_me():
     for r in q("SELECT id FROM courses WHERE owner=?", (g.uid,)):
@@ -1143,14 +1319,17 @@ def delete_me():
 
 @app.route("/api/courses", methods=["GET"])
 def list_courses():
+    today = datetime.date.today().isoformat()
     out = []
     for c in q("SELECT * FROM courses WHERE owner=? ORDER BY id DESC", (g.uid,)):
         o = json.loads(c["outline"])
         total = sum(len(u["lessons"]) for u in o["units"])
         done = q("SELECT COUNT(*) AS n FROM lessons WHERE course_id=? AND completed=1", (c["id"],), one=True)["n"]
+        due = q("SELECT COUNT(*) AS n FROM concepts WHERE course_id=? AND due IS NOT NULL AND due <= ?",
+                (c["id"], today), one=True)["n"]
         yr = c["year"] or "adult"
         out.append(dict(id=c["id"], title=o["title"], topic=c["topic"], level=c["level"],
-                        year=yr, year_label=year_info(yr)[0], total=total, done=done))
+                        year=yr, year_label=year_info(yr)[0], total=total, done=done, due=due))
     return jsonify(out)
 
 
@@ -1249,6 +1428,7 @@ def get_course(cid):
     c = q("SELECT * FROM courses WHERE id=?", (cid,), one=True)
     if not c:
         return jsonify(error="not found"), 404
+    today = datetime.date.today().isoformat()
     done = {(r["unit"], r["idx"]): r["best"] for r in
             q("SELECT unit, idx, best FROM lessons WHERE course_id=? AND completed=1", (cid,))}
     outline = json.loads(c["outline"])
@@ -1256,15 +1436,36 @@ def get_course(cid):
         for li, l in enumerate(u["lessons"]):
             l["done"] = (ui, li) in done
             l["best"] = done.get((ui, li), 0)
-    concepts = [dict(name=r["name"], correct=r["correct"], wrong=r["wrong"],
-                     mastery=round(100 * r["correct"] / max(1, r["correct"] + r["wrong"])))
-                for r in q("SELECT * FROM concepts WHERE course_id=? ORDER BY (correct*1.0/(correct+wrong+0.01))",
-                           (cid,))]
+    concepts = []
+    due_count = 0
+    for r in q("SELECT * FROM concepts WHERE course_id=? ORDER BY (correct*1.0/(correct+wrong+0.01))", (cid,)):
+        due = r["due"]
+        is_due = bool(due and due <= today)
+        if is_due:
+            due_count += 1
+        concepts.append(dict(
+            name=r["name"],
+            correct=r["correct"],
+            wrong=r["wrong"],
+            stage=r["stage"] or 0,
+            due=due,
+            is_due=is_due,
+            mastery=round(100 * r["correct"] / max(1, r["correct"] + r["wrong"])),
+        ))
     sources = [dict(id=s["id"], kind=s["kind"], title=s["title"], url=s["url"])
                for s in q("SELECT * FROM sources WHERE course_id=?", (cid,))]
     yr = c["year"] or "adult"
-    return jsonify(id=cid, outline=outline, concepts=concepts, sources=sources,
-                   level=c["level"], year=yr, year_label=year_info(yr)[0])
+    return jsonify(
+        id=cid,
+        outline=outline,
+        concepts=concepts,
+        due_count=due_count,
+        sources=sources,
+        level=c["level"],
+        year=yr,
+        year_label=year_info(yr)[0],
+        share_code=c["share_code"],
+    )
 
 
 @app.route("/api/courses/<int:cid>", methods=["DELETE"])
@@ -1314,6 +1515,7 @@ def more_sources(cid):
             try:
                 outline = build_outline(cid, c["topic"], c["level"], c["goal"], c["year"] or "adult")
                 q("DELETE FROM lessons WHERE course_id=?", (cid,), commit=True)
+                q("DELETE FROM flashcards WHERE course_id=?", (cid,), commit=True)
                 q("UPDATE courses SET outline=? WHERE id=?", (json.dumps(outline), cid), commit=True)
                 _prefetch_lesson_bg(cid, 0, 0)
                 rebuilt = True
@@ -1373,14 +1575,26 @@ def result(cid):
     today = datetime.date.today()
     conn = get_db()
     best_fn = "GREATEST" if IS_PG else "MAX"
+    sr_days = (1, 3, 7, 14, 30)
     for r in d.get("results", []):
-        col = "correct" if r["correct"] else "wrong"
+        name = str(r.get("concept") or "general")[:80]
+        ok = bool(r.get("correct"))
+        cur_row = conn.execute(
+            _sql("SELECT stage FROM concepts WHERE course_id=? AND name=?"),
+            (cid, name),
+        ).fetchone()
+        cur_stage = (cur_row["stage"] or 0) if cur_row else 0
+        next_stage = min(cur_stage + 1, 5) if ok else 0
+        wait_days = sr_days[min(next_stage, len(sr_days) - 1)] if ok else 1
+        next_due = (today + datetime.timedelta(days=wait_days)).isoformat()
+        col = "correct" if ok else "wrong"
         conn.execute(
             _sql(
-                f"INSERT INTO concepts(course_id,name,{col},last) VALUES (?,?,1,?) "
-                f"ON CONFLICT(course_id,name) DO UPDATE SET {col}=concepts.{col}+1, last=excluded.last"
+                f"INSERT INTO concepts(course_id,name,{col},last,stage,due) VALUES (?,?,1,?,?,?) "
+                f"ON CONFLICT(course_id,name) DO UPDATE SET {col}=concepts.{col}+1, "
+                f"last=excluded.last, stage=excluded.stage, due=excluded.due"
             ),
-            (cid, r["concept"], today.isoformat()),
+            (cid, name, today.isoformat(), next_stage, next_due),
         )
     if d.get("kind") == "lesson":
         pct = int(d.get("score", 0))
@@ -1470,6 +1684,183 @@ def chat(cid):
         return jsonify(reply=text, refs=refs, web=[dict(title=t, url=u) for t, u in cites])
     except Exception as e:
         return jsonify(error=str(e)), 500
+
+
+
+
+@app.route("/api/courses/<int:cid>/revise", methods=["POST"])
+def revise(cid):
+    """Spaced-repetition daily revision targeting concepts due today."""
+    today = datetime.date.today().isoformat()
+    due_rows = q(
+        "SELECT name FROM concepts WHERE course_id=? AND due IS NOT NULL AND due <= ? "
+        "ORDER BY stage ASC, due ASC LIMIT 8",
+        (cid, today),
+    )
+    if not due_rows:
+        return jsonify(empty=True, exercises=[])
+    if over_limit("quiz"):
+        return too_many()
+    due_names = [r["name"] for r in due_rows]
+    c = q("SELECT * FROM courses WHERE id=?", (cid,), one=True)
+    year_label, year_guide, _, _, _ = year_info(c["year"])
+    outline = json.loads(c["outline"])
+    chunks = retrieve(cid, f"{c['topic']} {' '.join(due_names)}", k=7)
+    n = max(4, min(10, len(due_names) * 2))
+    try:
+        data = ask_json(
+            "You are a warm tutor writing a quick spaced-repetition revision session. "
+            "Base every question on the material provided and match the learner's school year.",
+            f"Course: {outline['title']}\nSchool year: {year_label}\nDepth guidelines: {year_guide}\n"
+            f"Concepts due for review (focus on these exact concept tags): {', '.join(due_names)}\n\n"
+            f"Material:\n{context_block(chunks)}\n\n"
+            f'Return JSON {{"exercises":[...]}} with {n} varied review questions using the exact due concept names in each "concept" field.\n'
+            f"{EXERCISE_SPEC}",
+            max_tokens=4000,
+        )
+        return jsonify(empty=False, exercises=data.get("exercises", []))
+    except Exception as e:
+        return jsonify(error=str(e)), 500
+
+
+@app.route("/api/courses/<int:cid>/report", methods=["POST"])
+def report_question(cid):
+    d = request.json or {}
+    q(
+        "INSERT INTO reports(course_id,uid,question,ref,reason,created) VALUES (?,?,?,?,?,?)",
+        (
+            cid,
+            g.uid,
+            str(d.get("question", ""))[:600],
+            str(d.get("ref", ""))[:120],
+            str(d.get("reason", "wrong or unclear"))[:300],
+            datetime.datetime.utcnow().isoformat(),
+        ),
+        commit=True,
+    )
+    return jsonify(ok=True)
+
+
+@app.route("/api/courses/<int:cid>/flashcards", methods=["GET", "POST"])
+def course_flashcards(cid):
+    """Get or generate cached flashcards + a 1-page cheat sheet for this course."""
+    row = q("SELECT content FROM flashcards WHERE course_id=?", (cid,), one=True)
+    if request.method == "GET":
+        return jsonify(json.loads(row["content"]) if row else {"ready": False})
+    force = bool((request.json or {}).get("force"))
+    if row and not force:
+        return jsonify(json.loads(row["content"]))
+    if over_limit("quiz"):
+        return too_many()
+    c = q("SELECT * FROM courses WHERE id=?", (cid,), one=True)
+    year_label, year_guide, _, _, _ = year_info(c["year"])
+    outline = json.loads(c["outline"])
+    lesson_titles = [l["title"] for u in outline["units"] for l in u["lessons"]]
+    chunks = retrieve(cid, f"{c['topic']} {' '.join(lesson_titles[:8])}", k=8)
+    try:
+        data = ask_json(
+            "You are a concise teacher creating flashcards and a crisp 1-page revision cheat sheet. "
+            "Ground everything in the provided material and match the learner's school year strictly.",
+            f"Course: {outline['title']}\nSchool year: {year_label}\nDepth guidelines: {year_guide}\n"
+            f"Topics: {', '.join(lesson_titles)}\n\nMaterial:\n{context_block(chunks)}\n\n"
+            'Return JSON: {"cards":[{"front":str,"back":str,"tag":str}] (10-14 concise Q/A or term/definition flashcards), '
+            '"cheatsheet":[{"heading":str,"bullets":[str,...]}] (3-5 crisp summary sections with 3-5 short bullets each)}. '
+            "Use $...$ for math formulas where appropriate.",
+            max_tokens=4000,
+        )
+        data["ready"] = True
+        q(
+            "INSERT INTO flashcards(course_id,content,updated) VALUES (?,?,?) "
+            "ON CONFLICT(course_id) DO UPDATE SET content=excluded.content, updated=excluded.updated",
+            (cid, json.dumps(data), datetime.datetime.utcnow().isoformat()),
+            commit=True,
+        )
+        return jsonify(data)
+    except Exception as e:
+        return jsonify(error=str(e)), 500
+
+
+@app.route("/api/courses/<int:cid>/share", methods=["POST"])
+def share_course(cid):
+    c = q("SELECT share_code FROM courses WHERE id=?", (cid,), one=True)
+    code = c["share_code"]
+    if not code:
+        code = secrets.token_urlsafe(7).replace("-", "").replace("_", "")[:10]
+        q("UPDATE courses SET share_code=? WHERE id=?", (code, cid), commit=True)
+    url = request.url_root.rstrip("/") + "/#/share/" + code
+    return jsonify(code=code, url=url)
+
+
+@app.route("/api/share/<code>", methods=["GET"])
+def get_shared_course(code):
+    c = q("SELECT * FROM courses WHERE share_code=?", (code,), one=True)
+    if not c:
+        return jsonify(error="Shared course not found."), 404
+    outline = json.loads(c["outline"])
+    src_count = q("SELECT COUNT(*) AS n FROM sources WHERE course_id=?", (c["id"],), one=True)["n"]
+    yr = c["year"] or "adult"
+    return jsonify(
+        code=code,
+        topic=c["topic"],
+        level=c["level"],
+        year=yr,
+        year_label=year_info(yr)[0],
+        outline=outline,
+        source_count=src_count,
+    )
+
+
+@app.route("/api/share/<code>/clone", methods=["POST"])
+def clone_shared_course(code):
+    src = q("SELECT * FROM courses WHERE share_code=?", (code,), one=True)
+    if not src:
+        return jsonify(error="Shared course not found."), 404
+    if q("SELECT COUNT(*) AS n FROM courses WHERE owner=?", (g.uid,), one=True)["n"] >= MAX_COURSES:
+        return jsonify(error=f"You can keep up to {MAX_COURSES} courses. Delete one to make room."), 400
+    new_cid = q(
+        "INSERT INTO courses(topic,level,year,goal,outline,created,owner) VALUES (?,?,?,?,?,?,?)",
+        (src["topic"], src["level"], src["year"] or "adult", src["goal"], src["outline"],
+         datetime.datetime.now().isoformat(), g.uid),
+        returning_id=True,
+    )
+    sid_map = {}
+    for s in q("SELECT * FROM sources WHERE course_id=?", (src["id"],)):
+        new_sid = q(
+            "INSERT INTO sources(course_id,kind,title,url) VALUES (?,?,?,?)",
+            (new_cid, s["kind"], s["title"], s["url"]),
+            returning_id=True,
+        )
+        sid_map[s["id"]] = new_sid
+    chunks = q("SELECT source_id, text FROM chunks WHERE course_id=?", (src["id"],))
+    conn = get_db()
+    if IS_PG:
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO chunks(course_id,source_id,text) VALUES (%s,%s,%s)",
+                [(new_cid, sid_map.get(ch["source_id"], ch["source_id"]), ch["text"]) for ch in chunks],
+            )
+    else:
+        cur = conn.cursor()
+        for ch in chunks:
+            nsid = sid_map.get(ch["source_id"], ch["source_id"])
+            cur.execute("INSERT INTO chunks(course_id,source_id,text) VALUES (?,?,?)", (new_cid, nsid, ch["text"]))
+            cur.execute("INSERT INTO chunks_fts(rowid,text,course_id,source_id) VALUES (?,?,?,?)",
+                        (cur.lastrowid, ch["text"], new_cid, nsid))
+    # Copy cached flashcards & lesson content (with completed=0, best=0) so cloned courses open instantly!
+    fc = q("SELECT content FROM flashcards WHERE course_id=?", (src["id"],), one=True)
+    if fc:
+        conn.execute(
+            _sql("INSERT INTO flashcards(course_id,content,updated) VALUES (?,?,?) ON CONFLICT DO NOTHING"),
+            (new_cid, fc["content"], datetime.datetime.utcnow().isoformat()),
+        )
+    for ls in q("SELECT unit, idx, content FROM lessons WHERE course_id=?", (src["id"],)):
+        if ls["content"] and ls["content"] != "{}":
+            conn.execute(
+                _sql("INSERT INTO lessons(course_id,unit,idx,content,completed,best) VALUES (?,?,?,?,0,0) ON CONFLICT DO NOTHING"),
+                (new_cid, ls["unit"], ls["idx"], ls["content"]),
+            )
+    conn.commit()
+    return jsonify(id=new_cid)
 
 
 if __name__ == "__main__":

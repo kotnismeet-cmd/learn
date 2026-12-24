@@ -34,6 +34,98 @@ function uploadWithProgress(path, formData, onProgress) {
 
 let course = null;        // currently opened course (full payload)
 let chatHistory = [];
+let currentUser = null;   // {email, name} when signed in, else null
+let authMode = "login";
+
+async function refreshAuth() {
+  try {
+    const a = await api("/auth/me");
+    currentUser = a.signed_in ? a.user : null;
+  } catch {
+    currentUser = null;
+  }
+  const btn = $("#authBtn");
+  if (btn) {
+    if (currentUser) {
+      btn.textContent = currentUser.name;
+      btn.classList.add("signed");
+      btn.title = "Signed in as " + currentUser.email;
+    } else {
+      btn.textContent = "Sign in";
+      btn.classList.remove("signed");
+      btn.title = "Sign in to save progress to your account";
+    }
+  }
+}
+
+function openAuthModal(mode = "login") {
+  authMode = mode;
+  const modal = $("#authModal");
+  $("#authErr").textContent = "";
+  if (currentUser) {
+    $("#authTitle").textContent = "Your account";
+    $("#authSignedOut").classList.add("hidden");
+    $("#authSignedIn").classList.remove("hidden");
+    $("#acctName").textContent = currentUser.name;
+    $("#acctEmail").textContent = currentUser.email;
+  } else {
+    $("#authSignedOut").classList.remove("hidden");
+    $("#authSignedIn").classList.add("hidden");
+    setAuthMode(mode);
+  }
+  modal.classList.remove("hidden");
+}
+
+function setAuthMode(mode) {
+  authMode = mode;
+  $("#authErr").textContent = "";
+  $("#authTitle").textContent = mode === "register" ? "Create your account" : "Sign in to LearnIt";
+  $("#authNameWrap").classList.toggle("hidden", mode !== "register");
+  $("#authSubmit").textContent = mode === "register" ? "Create account" : "Sign in";
+  $("#authForm").password.autocomplete = mode === "register" ? "new-password" : "current-password";
+  document.querySelectorAll("[data-amode]").forEach(b => b.classList.toggle("on", b.dataset.amode === mode));
+}
+
+$("#authBtn").onclick = () => openAuthModal("login");
+$("#authClose").onclick = () => $("#authModal").classList.add("hidden");
+$("#authModal").onclick = e => { if (e.target.id === "authModal") $("#authModal").classList.add("hidden"); };
+document.querySelectorAll("[data-amode]").forEach(b => b.onclick = () => setAuthMode(b.dataset.amode));
+
+$("#authForm").onsubmit = async e => {
+  e.preventDefault();
+  const f = e.target;
+  const btn = $("#authSubmit");
+  $("#authErr").textContent = "";
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spin"></span>' + (authMode === "register" ? "Creating account…" : "Signing in…");
+  try {
+    const endpoint = authMode === "register" ? "/auth/register" : "/auth/login";
+    const body = { email: f.email.value.trim(), password: f.password.value };
+    if (authMode === "register") body.name = f.name.value.trim();
+    const r = await post(endpoint, body);
+    f.reset();
+    $("#authModal").classList.add("hidden");
+    await refreshAuth();
+    if (r.merged > 0) alert(`Signed in! Moved ${r.merged} course${r.merged > 1 ? "s" : ""} from this device into your account.`);
+    location.hash = "";
+    route();
+  } catch (err) {
+    $("#authErr").textContent = err.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = authMode === "register" ? "Create account" : "Sign in";
+  }
+};
+
+$("#logoutBtn").onclick = async () => {
+  try {
+    await post("/auth/logout", {});
+    $("#authModal").classList.add("hidden");
+    await refreshAuth();
+    location.hash = "";
+    route();
+  } catch (err) { alert(err.message); }
+};
 
 async function refreshStats() {
   const s = await api("/stats");
@@ -43,7 +135,8 @@ async function refreshStats() {
 
 /* ------------------------------------------------------------------ routing */
 window.addEventListener("hashchange", route);
-function route() {
+async function route() {
+  await refreshAuth();
   refreshStats().catch(() => {});
   const m = location.hash.match(/^#\/course\/(\d+)/);
   m ? showCourse(+m[1]) : showHome();
@@ -58,6 +151,9 @@ async function showHome() {
     <h1>Learn it once. <span>Master it for good.</span></h1>
     <p>Give LearnIt a topic or your own notes. It builds short lessons, quizzes you on what you miss, and a tutor answers from your material.</p>
     <div class="feats"><span>Web research</span><span>Your PDFs &amp; notes</span><span>Adaptive quizzes</span><span>AI tutor</span></div></section>
+    ${currentUser
+      ? `<div class="sync-banner on"><div><b>Account synced</b><div class="small">Signed in as ${esc(currentUser.name)} (${esc(currentUser.email)}) — courses and progress follow you across devices.</div></div><button class="btn ghost" type="button" id="acctManageBtn">Account</button></div>`
+      : `<div class="sync-banner"><div><b>Save progress to your account</b><div class="small">Right now your courses are only tied to this browser. Sign in to keep your progress across devices.</div></div><div class="row"><button class="btn" type="button" id="bannerSignIn">Sign in</button><button class="btn ghost" type="button" id="bannerSignUp">Create account</button></div></div>`}
     <div class="card">
       <form id="newForm">
         <label>Topic</label>
@@ -106,7 +202,10 @@ async function showHome() {
         <button class="btn ghost del" data-id="${c.id}">Delete</button>
       </div>`).join("") : '<p class="small">No courses yet. Create your first one above.</p>'}
     <div class="danger"><button class="btn ghost" id="wipe">Delete all my data</button>
-    <span class="small">Removes every course, score and setting tied to this browser.</span></div>`;
+    <span class="small">Removes every course, score and setting tied to ${currentUser ? "your account" : "this browser"}.</span></div>`;
+  if ($("#bannerSignIn")) $("#bannerSignIn").onclick = () => openAuthModal("login");
+  if ($("#bannerSignUp")) $("#bannerSignUp").onclick = () => openAuthModal("register");
+  if ($("#acctManageBtn")) $("#acctManageBtn").onclick = () => openAuthModal("login");
   $("#wipe").onclick = async e => {
     const b = e.target;
     if (!b.dataset.arm) { b.dataset.arm = 1; b.textContent = "Click again to delete everything"; b.classList.add("red"); setTimeout(() => { if (b.isConnected) { delete b.dataset.arm; b.textContent = "Delete all my data"; b.classList.remove("red"); } }, 4000); return; }

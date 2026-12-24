@@ -5,6 +5,57 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": 
 const shuffle = a => { a = [...a]; for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
 const norm = s => String(s).toLowerCase().replace(/[^a-z0-9 ]/g, "").replace(/\s+/g, " ").trim();
 
+function renderRich(s) {
+  let out = esc(s ?? "");
+  const blocks = [];
+  out = out.replace(/```(?:[a-zA-Z0-9_-]+)?\n?([\s\S]*?)```/g, (_, code) => {
+    blocks.push(`<pre><code>${code.trim()}</code></pre>`);
+    return `@@BLOCK${blocks.length - 1}@@`;
+  });
+  out = out.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  out = out.replace(/\n/g, "<br>");
+  blocks.forEach((b, i) => { out = out.replace(`@@BLOCK${i}@@`, b); });
+  return out;
+}
+
+function typesetMath(root = document.body) {
+  if (typeof window.renderMathInElement !== "function" || !root) return;
+  try {
+    window.renderMathInElement(root, {
+      delimiters: [
+        { left: "$$", right: "$$", display: true },
+        { left: "$", right: "$", display: false },
+        { left: "\\(", right: "\\)", display: false },
+        { left: "\\[", right: "\\]", display: true },
+      ],
+      throwOnError: false,
+    });
+  } catch {}
+}
+
+let speakingBtn = null;
+function stopSpeech() {
+  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+  if (speakingBtn) {
+    speakingBtn.classList.remove("on");
+    speakingBtn.textContent = "🔊 Listen";
+    speakingBtn = null;
+  }
+}
+function toggleSpeak(text, btn) {
+  if (!("speechSynthesis" in window)) return alert("Read-aloud is not supported in this browser.");
+  if (speakingBtn === btn) return stopSpeech();
+  stopSpeech();
+  const clean = String(text || "").replace(/```[\s\S]*?```/g, " code example ").replace(/[$`*_#]/g, "");
+  const u = new SpeechSynthesisUtterance(clean);
+  u.rate = 0.96;
+  speakingBtn = btn;
+  btn.classList.add("on");
+  btn.textContent = "⏹ Stop";
+  u.onend = u.onerror = () => { if (speakingBtn === btn) stopSpeech(); };
+  window.speechSynthesis.speak(u);
+}
+
 async function api(path, opts = {}) {
   const r = await fetch("/api" + path, opts);
   const data = await r.json().catch(() => ({}));
@@ -76,15 +127,27 @@ function openAuthModal(mode = "login") {
   modal.classList.remove("hidden");
 }
 
+let resetToken = null;
 function setAuthMode(mode) {
   authMode = mode;
   $("#authErr").textContent = "";
-  $("#authTitle").textContent = mode === "register" ? "Create your account" : "Sign in to LearnIt";
+  $("#authOk").textContent = "";
+  const f = $("#authForm");
+  const isForgot = mode === "forgot";
+  const isReset = mode === "reset";
+  $("#authTitle").textContent = mode === "register" ? "Create your account" : isForgot ? "Reset password" : isReset ? "Choose a new password" : "Sign in to LearnIt";
   $("#authNameWrap").classList.toggle("hidden", mode !== "register");
-  $("#authSubmit").textContent = mode === "register" ? "Create account" : "Sign in";
-  $("#authForm").password.autocomplete = mode === "register" ? "new-password" : "current-password";
+  f.email.parentElement && (f.email.previousElementSibling.classList.toggle("hidden", isReset), f.email.classList.toggle("hidden", isReset));
+  f.email.required = !isReset;
+  f.password.previousElementSibling.classList.toggle("hidden", isForgot);
+  f.password.classList.toggle("hidden", isForgot);
+  f.password.required = !isForgot;
+  $("#forgotLink").classList.toggle("hidden", mode !== "login");
+  $("#authSubmit").textContent = mode === "register" ? "Create account" : isForgot ? "Send reset link" : isReset ? "Save new password" : "Sign in";
+  f.password.autocomplete = (mode === "register" || isReset) ? "new-password" : "current-password";
   document.querySelectorAll("[data-amode]").forEach(b => b.classList.toggle("on", b.dataset.amode === mode));
 }
+$("#forgotLink").onclick = () => setAuthMode("forgot");
 
 $("#authBtn").onclick = () => openAuthModal("login");
 $("#authClose").onclick = () => $("#authModal").classList.add("hidden");
@@ -96,9 +159,26 @@ $("#authForm").onsubmit = async e => {
   const f = e.target;
   const btn = $("#authSubmit");
   $("#authErr").textContent = "";
+  $("#authOk").textContent = "";
   btn.disabled = true;
-  btn.innerHTML = '<span class="spin"></span>' + (authMode === "register" ? "Creating account…" : "Signing in…");
+  btn.innerHTML = '<span class="spin"></span>Working…';
   try {
+    if (authMode === "forgot") {
+      const r = await post("/auth/forgot", { email: f.email.value.trim() });
+      $("#authOk").textContent = r.message || "Reset link sent.";
+      return;
+    }
+    if (authMode === "reset") {
+      await post("/auth/reset", { token: resetToken, password: f.password.value });
+      resetToken = null;
+      f.reset();
+      $("#authModal").classList.add("hidden");
+      await refreshAuth();
+      alert("Password updated! You are now signed in.");
+      location.hash = "";
+      route();
+      return;
+    }
     const endpoint = authMode === "register" ? "/auth/register" : "/auth/login";
     const body = { email: f.email.value.trim(), password: f.password.value };
     if (authMode === "register") body.name = f.name.value.trim();
@@ -113,7 +193,8 @@ $("#authForm").onsubmit = async e => {
     $("#authErr").textContent = err.message;
   } finally {
     btn.disabled = false;
-    btn.textContent = authMode === "register" ? "Create account" : "Sign in";
+    setAuthMode(authMode);
+    if ($("#authOk").textContent) $("#authErr").textContent = "";
   }
 };
 
@@ -136,8 +217,18 @@ async function refreshStats() {
 /* ------------------------------------------------------------------ routing */
 window.addEventListener("hashchange", route);
 async function route() {
+  stopSpeech();
   await refreshAuth();
   refreshStats().catch(() => {});
+  const rs = location.hash.match(/^#\/reset\/([A-Za-z0-9_-]+)/);
+  if (rs) {
+    resetToken = rs[1];
+    await showHome();
+    openAuthModal("reset");
+    return;
+  }
+  const sh = location.hash.match(/^#\/share\/([A-Za-z0-9]+)/);
+  if (sh) return showShared(sh[1]);
   const m = location.hash.match(/^#\/course\/(\d+)/);
   m ? showCourse(+m[1]) : showHome();
 }
@@ -182,8 +273,8 @@ async function showHome() {
         </div>
         <label>Goal (optional)</label>
         <input type="text" name="goal" placeholder="e.g. pass my exam in 2 weeks">
-        <label>Your study material (PDF, DOCX, PPTX, TXT, MD)</label>
-        <input type="file" name="files" multiple accept=".pdf,.docx,.pptx,.txt,.md,.csv">
+        <label>Your study material (PDF, DOCX, PPTX, Photos/Images, TXT, MD)</label>
+        <input type="file" name="files" multiple accept=".pdf,.docx,.pptx,.png,.jpg,.jpeg,.webp,.txt,.md,.csv">
         <div class="small" id="fileInfo"></div>
         <label>Web pages to include (one URL per line)</label>
         <textarea name="urls" rows="2" placeholder="https://…"></textarea>
@@ -338,18 +429,33 @@ async function showCourse(id) {
   const total = o.units.reduce((n, u) => n + u.lessons.length, 0);
   const done = o.units.reduce((n, u) => n + u.lessons.filter(l => l.done).length, 0);
   app.innerHTML = `
-    <a href="#/" class="small">← All courses</a>
+    <div class="row no-print" style="justify-content:space-between">
+      <a href="#/" class="small">← All courses</a>
+      <button class="btn ghost" id="shareBtn" type="button" style="padding:7px 14px;font-size:13px">Share course</button>
+    </div>
     <h1>${esc(o.title)}</h1>
     <p class="small">${course.year_label ? esc(course.year_label) + " · " : ""}${esc(course.level || "")}${o.description ? " — " + esc(o.description) : ""}</p>
-    <div class="row"><div class="bar"><i style="width:${total ? 100 * done / total : 0}%"></i></div><span class="small">${done}/${total}</span></div>
-    <div class="tabs">
+    <div class="row no-print"><div class="bar"><i style="width:${total ? 100 * done / total : 0}%"></i></div><span class="small">${done}/${total}</span></div>
+    <div class="tabs no-print">
       <button class="tab" data-t="path">Learn</button>
       <button class="tab" data-t="revise">Revise${course.due_count ? ` <span class="badge">${course.due_count}</span>` : ""}</button>
-      <button class="tab" data-t="quiz">Quiz</button><button class="tab" data-t="mastery">Mastery</button><button class="tab" data-t="sources">Sources</button>
+      <button class="tab" data-t="quiz">Quiz</button>
+      <button class="tab" data-t="cards">Cards</button>
+      <button class="tab" data-t="mastery">Mastery</button>
+      <button class="tab" data-t="sources">Sources</button>
     </div>
     <div id="tabBody"></div>`;
+  $("#shareBtn").onclick = async e => {
+    const b = e.target; b.disabled = true; b.textContent = "Creating link…";
+    try {
+      const r = await post(`/courses/${course.id}/share`, {});
+      if (navigator.clipboard) await navigator.clipboard.writeText(r.url).catch(() => {});
+      prompt("Share this link so anyone can add this course to their LearnIt account:", r.url);
+    } catch (err) { alert(err.message); }
+    finally { b.disabled = false; b.textContent = "Share course"; }
+  };
   app.querySelectorAll(".tab").forEach(b => { b.classList.toggle("on", b.dataset.t === tab); b.onclick = () => { tab = b.dataset.t; showCourse(id); }; });
-  ({ path: renderPath, revise: renderRevise, quiz: renderQuizTab, mastery: renderMastery, sources: renderSources })[tab]();
+  ({ path: renderPath, revise: renderRevise, quiz: renderQuizTab, cards: renderCardsTab, mastery: renderMastery, sources: renderSources })[tab]();
 }
 
 function renderPath() {
@@ -406,6 +512,107 @@ function renderQuizTab() {
   };
 }
 
+async function showShared(code) {
+  course = null; chatHistory = []; $("#chatFab").classList.add("hidden"); $("#chatPanel").classList.add("hidden");
+  try {
+    const s = await api("/share/" + code);
+    const o = s.outline;
+    app.innerHTML = `
+      <a href="#/" class="small">← Back to LearnIt</a>
+      <div class="card" style="margin-top:14px">
+        <div class="eyebrow">Shared course</div>
+        <h1 style="margin:8px 0">${esc(o.title)}</h1>
+        <p class="small">${esc(s.year_label)} · ${esc(s.level)} · ${o.units.length} units · ${s.source_count} sources</p>
+        <p>${esc(o.description || "")}</p>
+        <p><button class="btn" id="cloneBtn">Add to my courses</button></p>
+      </div>
+      ${o.units.map((u, i) => `<div class="card"><b>Unit ${i + 1}: ${esc(u.title)}</b><div class="small">${esc(u.summary || "")}</div>
+        <div class="small" style="margin-top:6px">${u.lessons.map(l => "• " + esc(l.title)).join("  ")}</div></div>`).join("")}`;
+    $("#cloneBtn").onclick = async e => {
+      e.target.disabled = true; e.target.innerHTML = '<span class="spin"></span>Copying to your account…';
+      try { const r = await post("/share/" + code + "/clone", {}); location.hash = "#/course/" + r.id; }
+      catch (err) { alert(err.message); e.target.disabled = false; e.target.textContent = "Add to my courses"; }
+    };
+  } catch (err) {
+    app.innerHTML = `<div class="card"><h3>Shared course unavailable</h3><p class="small">${esc(err.message)}</p><p><a href="#/" class="btn">Go home</a></p></div>`;
+  }
+}
+
+let fcState = { data: null, cid: null, view: "cards", idx: 0, flipped: false };
+async function renderCardsTab() {
+  const tb = $("#tabBody");
+  if (fcState.cid !== course.id) fcState = { data: null, cid: course.id, view: "cards", idx: 0, flipped: false };
+  if (!fcState.data) {
+    tb.innerHTML = `<div class="card"><p class="small"><span class="spin"></span>Loading flashcards &amp; cheat sheet…</p></div>`;
+    try {
+      const existing = await api(`/courses/${course.id}/flashcards`);
+      if (existing && existing.ready) fcState.data = existing;
+    } catch {}
+  }
+  if (!fcState.data) {
+    tb.innerHTML = `<div class="card"><h3>Flashcards &amp; Cheat Sheet</h3>
+      <p class="small">Generate a swipeable deck of study flashcards and a 1-page printable cheat sheet directly from your course sources.</p>
+      <p><button class="btn" id="genFc">Generate flashcards &amp; cheat sheet</button></p></div>`;
+    $("#genFc").onclick = async e => {
+      e.target.disabled = true; e.target.innerHTML = '<span class="spin"></span>Creating flashcards &amp; cheat sheet…';
+      try { fcState.data = await post(`/courses/${course.id}/flashcards`, {}); renderCardsTab(); }
+      catch (err) { alert(err.message); renderCardsTab(); }
+    };
+    return;
+  }
+  const cards = fcState.data.cards || [];
+  const cs = fcState.data.cheatsheet || [];
+  const c = cards[fcState.idx] || { front: "", back: "", tag: "" };
+  tb.innerHTML = `
+    <div class="row no-print" style="justify-content:space-between;margin-bottom:10px">
+      <div class="row">
+        <button class="btn ${fcState.view === "cards" ? "" : "ghost"}" id="vCards" style="padding:8px 14px;font-size:13px">Flashcards (${cards.length})</button>
+        <button class="btn ${fcState.view === "sheet" ? "" : "ghost"}" id="vSheet" style="padding:8px 14px;font-size:13px">Cheat Sheet</button>
+      </div>
+      <div class="row">
+        ${fcState.view === "sheet" ? `<button class="btn ghost" id="printCs" style="padding:8px 14px;font-size:13px">Print / Save PDF</button>` : ""}
+        <button class="btn ghost" id="regenFc" style="padding:8px 14px;font-size:13px">Regenerate</button>
+      </div>
+    </div>
+    ${fcState.view === "cards" ? `
+      <div class="fc-wrap">
+        <div class="fc-card ${fcState.flipped ? "flipped" : ""}" id="fcCard">
+          <div class="fc-side">${fcState.flipped ? "Answer" : "Question"}${c.tag ? " · " + esc(c.tag) : ""}</div>
+          <div class="fc-text rich">${renderRich(fcState.flipped ? c.back : c.front)}</div>
+          <div class="small" style="margin-top:18px">Click card to flip</div>
+        </div>
+      </div>
+      <div class="row" style="justify-content:space-between">
+        <button class="btn ghost" id="fcPrev" ${fcState.idx === 0 ? "disabled" : ""}>← Prev</button>
+        <div class="row">
+          <span class="small">${fcState.idx + 1} / ${cards.length}</span>
+          <button class="speak-btn" id="fcSpeak" type="button">🔊 Listen</button>
+        </div>
+        <button class="btn ghost" id="fcNext" ${fcState.idx >= cards.length - 1 ? "disabled" : ""}>Next →</button>
+      </div>` : `
+      <div id="csPrint">
+        <h2>${esc(course.outline.title)} — Cheat Sheet</h2>
+        <p class="small">${esc(course.year_label || "")} · ${esc(course.level || "")}</p>
+        ${cs.map(sec => `<div class="cs-sec"><h3>${esc(sec.heading)}</h3>
+          <ul class="rich">${(sec.bullets || []).map(b => `<li>${renderRich(b)}</li>`).join("")}</ul></div>`).join("")}
+      </div>`}`;
+  typesetMath(tb);
+  $("#vCards").onclick = () => { stopSpeech(); fcState.view = "cards"; renderCardsTab(); };
+  $("#vSheet").onclick = () => { stopSpeech(); fcState.view = "sheet"; renderCardsTab(); };
+  if ($("#printCs")) $("#printCs").onclick = () => window.print();
+  $("#regenFc").onclick = async e => {
+    e.target.disabled = true; e.target.innerHTML = '<span class="spin"></span>Regenerating…';
+    try { fcState.data = await post(`/courses/${course.id}/flashcards`, { force: true }); fcState.idx = 0; fcState.flipped = false; renderCardsTab(); }
+    catch (err) { alert(err.message); renderCardsTab(); }
+  };
+  if ($("#fcCard")) {
+    $("#fcCard").onclick = () => { stopSpeech(); fcState.flipped = !fcState.flipped; renderCardsTab(); };
+    $("#fcPrev").onclick = () => { stopSpeech(); if (fcState.idx > 0) { fcState.idx--; fcState.flipped = false; renderCardsTab(); } };
+    $("#fcNext").onclick = () => { stopSpeech(); if (fcState.idx < cards.length - 1) { fcState.idx++; fcState.flipped = false; renderCardsTab(); } };
+    $("#fcSpeak").onclick = e => toggleSpeak(fcState.flipped ? c.back : c.front, e.target);
+  }
+}
+
 function renderMastery() {
   const c = course.concepts;
   const when = x => !x.due ? "" : x.is_due ? "review due" : x.stage >= 5 ? "mastered" : "next review " + fmtDate(x.due);
@@ -420,7 +627,7 @@ function renderSources() {
   const doneCount = course.outline.units.reduce((n, u) => n + u.lessons.filter(l => l.done).length, 0);
   $("#tabBody").innerHTML = `
     <div class="card"><h3>Add more material</h3>
-      <input type="file" id="sFiles" multiple accept=".pdf,.docx,.pptx,.txt,.md,.csv">
+      <input type="file" id="sFiles" multiple accept=".pdf,.docx,.pptx,.png,.jpg,.jpeg,.webp,.txt,.md,.csv">
       <textarea id="sUrls" rows="2" placeholder="URLs, one per line"></textarea>
       <input type="text" id="sResearch" placeholder="Research the web for… (e.g. 'common exam questions')">
       <label style="font-weight:600;text-transform:none;letter-spacing:0"><input type="checkbox" id="sRebuild" ${doneCount === 0 ? "checked" : ""}> Update course units &amp; lessons with this new material${doneCount > 0 ? " (resets lesson progress)" : ""}</label>
@@ -481,7 +688,7 @@ function runSession(s) {
   const el = document.createElement("div");
   el.className = "player"; document.body.appendChild(el);
 
-  const exit = () => { clearInterval(tick); el.remove(); showCourse(course.id); };
+  const exit = () => { stopSpeech(); clearInterval(tick); el.remove(); showCourse(course.id); };
   const mmss = t => Math.floor(t / 60) + ":" + String(t % 60).padStart(2, "0");
   function frame(body, foot) {
     el.innerHTML = `<div class="ptop"><button class="x" id="pq" aria-label="Quit">✕</button><div class="bar"><i style="width:${100 * answered / Math.max(1, totalEx)}%"></i></div>
@@ -498,14 +705,19 @@ function runSession(s) {
   }
 
   function showCard(c) {
-    frame(`<h2>${esc(c.title)}</h2><div class="teach">${esc(c.body)}${c.example ? `<div class="ex">💡 ${esc(c.example)}</div>` : ""}${srcLine(c.source)}</div>`,
+    stopSpeech();
+    frame(`<div class="row" style="justify-content:space-between;align-items:flex-start"><h2>${esc(c.title)}</h2><button class="speak-btn" id="speakBtn" type="button">🔊 Listen</button></div>
+      <div class="teach rich">${renderRich(c.body)}${c.example ? `<div class="ex rich">💡 ${renderRich(c.example)}</div>` : ""}${srcLine(c.source)}</div>`,
       `<span class="small">AI can make mistakes. Check key facts with your textbook.</span><button class="btn" id="cont">Continue</button>`);
-    $("#cont").onclick = () => { pos++; next(); };
+    typesetMath(el);
+    $("#speakBtn").onclick = e => toggleSpeak(`${c.title}. ${c.body}${c.example ? ". Example: " + c.example : ""}`, e.target);
+    $("#cont").onclick = () => { stopSpeech(); pos++; next(); };
   }
 
   function showExercise(ex) {
+    stopSpeech();
     let getAnswer, locked = false;
-    let body = `<h2>${esc(ex.q)}</h2>`;
+    let body = `<div class="row" style="justify-content:space-between;align-items:flex-start"><h2 class="rich">${renderRich(ex.q)}</h2><button class="speak-btn" id="speakBtn" type="button">🔊 Listen</button></div>`;
     if (ex.type === "mcq") {
       body += shuffle(ex.options.map((t, i) => ({ t, i }))).map(o => `<button class="opt" data-i="${o.i}">${esc(o.t)}</button>`).join("");
     } else if (ex.type === "tf") {
@@ -520,6 +732,8 @@ function runSession(s) {
       body += `<div class="match"><div id="mL"></div><div id="mR"></div></div>`;
     }
     frame(body, `<span></span><button class="btn" id="check" disabled>Check</button>`);
+    typesetMath(el);
+    $("#speakBtn").onclick = e => toggleSpeak(ex.q, e.target);
     const check = $("#check");
     const setReady = v => check.disabled = !v;
     let value = null;
@@ -590,7 +804,7 @@ function runSession(s) {
       } else {
         const reveal = !ok ? `<div class="small">Answer: ${esc(answerText(ex))}</div>` : "";
         pf.innerHTML = `<div class="in"><div><b>${ok ? "Correct" : "Not quite. This one will come back."}</b>${reveal}
-          <div class="small" style="color:inherit">${esc(ex.explain || "")}</div>${srcLine(ex.source)}
+          <div class="small rich" style="color:inherit">${renderRich(ex.explain || "")}</div>${srcLine(ex.source)}
           <button class="linkbtn" id="rep">Report a problem with this question</button></div>
           <button class="btn ${ok ? "" : "red"}" id="cont">Continue</button></div>`;
         $("#rep").onclick = async e => {
@@ -598,7 +812,8 @@ function runSession(s) {
           e.target.disabled = true;
         };
       }
-      $("#cont").onclick = () => { pos++; next(); };
+      typesetMath(pf);
+      $("#cont").onclick = () => { stopSpeech(); pos++; next(); };
       $("#cont").focus();
     };
   }
@@ -646,7 +861,7 @@ $("#chatForm").onsubmit = async e => {
     const r = await post(`/courses/${course.id}/chat`, { messages: chatHistory, web: $("#chatWeb").checked });
     const links = r.web.map(w => `<a href="${esc(w.url)}" target="_blank" rel="noopener">${esc(w.title)}</a>`).join(" · ");
     const refs = r.refs.length ? `<span class="refs">Sources: ${r.refs.map(x => `[S${x.n}] ${esc(x.title)}`).join("; ")}${links ? "<br>Web: " + links : ""}</span>` : "";
-    wait.textContent = r.reply; wait.insertAdjacentHTML("beforeend", refs);
+    wait.classList.add("rich"); wait.innerHTML = renderRich(r.reply) + refs; typesetMath(wait);
     chatHistory.push({ role: "assistant", content: r.reply });
   } catch (err) { wait.textContent = "Error: " + err.message; chatHistory.pop(); }
   $("#chatLog").scrollTop = 1e9;

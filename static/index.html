@@ -6,6 +6,9 @@
 <title>LearnIt</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@500;700&family=JetBrains+Mono:wght@500&family=Sora:wght@600;800&display=swap">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"></script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -47,7 +50,9 @@
         <label>Password</label>
         <input type="password" name="password" required minlength="6" autocomplete="current-password" placeholder="At least 6 characters">
         <div id="authErr" class="small" style="color:var(--r);margin-top:8px;font-weight:700"></div>
+        <div id="authOk" class="small" style="color:var(--g);margin-top:8px;font-weight:700"></div>
         <p style="margin-top:14px"><button class="btn" id="authSubmit" style="width:100%">Sign in</button></p>
+        <p style="text-align:center;margin:8px 0 0"><button type="button" class="linkbtn" id="forgotLink">Forgot password?</button></p>
         <p class="small">Your courses, XP, streaks and mastery are saved to your account so you can continue on any device.</p>
       </form>
     </div>

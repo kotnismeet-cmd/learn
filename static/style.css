@@ -154,3 +154,22 @@ label{display:block;margin-top:14px;font:700 13px var(--body);letter-spacing:.02
 .modal-head .x{background:none;border:0;font-size:18px;color:var(--mut);cursor:pointer}
 .sync-banner{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;padding:14px 16px;margin:14px 0;border:1px solid var(--line);border-radius:16px;background:var(--surface)}
 .sync-banner.on{border-color:color-mix(in srgb,var(--teal) 45%,var(--line))}
+.rich code{font-family:var(--mono);font-size:.9em;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:1px 6px}
+.rich pre{margin:10px 0;padding:12px 14px;border-radius:12px;background:var(--bg);border:1px solid var(--line);overflow-x:auto;font:500 13px/1.5 var(--mono)}
+.rich pre code{background:none;border:0;padding:0;font-size:inherit}
+.speak-btn{border:1px solid var(--line);background:var(--surface);color:var(--fg);border-radius:999px;padding:6px 12px;font:700 13px var(--body);cursor:pointer;display:inline-flex;align-items:center;gap:6px;transition:border-color .15s}
+.speak-btn:hover,.speak-btn.on{border-color:var(--teal);color:var(--teal)}
+.fc-wrap{perspective:1000px;margin:14px 0}
+.fc-card{min-height:220px;padding:28px 24px;border-radius:20px;background:var(--surface);border:1px solid var(--line);box-shadow:var(--shadow);cursor:pointer;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;transition:transform .18s,border-color .18s}
+.fc-card:hover{border-color:var(--b);transform:translateY(-2px)}
+.fc-card.flipped{background:var(--card);border-color:var(--teal)}
+.fc-side{font:500 11px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--teal);margin-bottom:12px}
+.fc-text{font-size:20px;line-height:1.5;max-width:48ch}
+.cs-sec{margin:16px 0;padding:16px 18px;border:1px solid var(--line);border-radius:16px;background:var(--surface)}
+.cs-sec ul{margin:10px 0 0;padding-left:1.3em}
+.cs-sec li{margin:6px 0}
+@media print{
+  header#top,#chatFab,#chatPanel,.tabs,.foot,.no-print{display:none!important}
+  body{background:#fff!important;color:#000!important}
+  .cs-sec,.card{border:1px solid #ccc!important;box-shadow:none!important;background:#fff!important;color:#000!important;break-inside:avoid}
+}

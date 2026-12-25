@@ -238,7 +238,7 @@ async function showHome() {
   course = null; chatHistory = []; $("#chatFab").classList.add("hidden"); $("#chatPanel").classList.add("hidden");
   const courses = await api("/courses");
   app.innerHTML = `
-    <section class="hero"><div class="eyebrow">Adaptive learning</div>
+    <section class="hero"><div class="eyebrow"><span class="live-dot"></span>Neural Learning OS // Online</div>
     <h1>Learn it once. <span>Master it for good.</span></h1>
     <p>Give LearnIt a topic or your own notes. It builds short lessons, quizzes you on what you miss, and a tutor answers from your material.</p>
     <div class="feats"><span>Web research</span><span>Your PDFs &amp; notes</span><span>Adaptive quizzes</span><span>AI tutor</span></div></section>
@@ -792,8 +792,9 @@ function runSession(s) {
       const firstTry = !seen.has(ex);
       seen.add(ex);
       if (firstTry) { results.push({ concept: ex.concept || "general", correct: ok }); answered++; }
-      if (ok) { if (firstTry) { correctFirst++; xp += 10; } else xp += 5; }
+      if (ok) { playSfx("ok"); if (firstTry) { correctFirst++; xp += 10; } else xp += 5; }
       else {
+        playSfx("bad");
         if (firstTry) missed.push(ex);
         if (!s.exam && !retried.has(ex)) { retried.add(ex); queue.push(ex); }        // one more try later, no penalty
       }
@@ -819,7 +820,7 @@ function runSession(s) {
   }
 
   async function finish() {
-    if (ended) return; ended = true; clearInterval(tick);
+    if (ended) return; ended = true; clearInterval(tick); playSfx("win");
     const score = Math.round(100 * correctFirst / Math.max(1, totalEx));
     xp += 10;
     if (s.kind === "lesson" && s.prevBest > 0 && score > s.prevBest) xp += 20;             // reward improvement
@@ -898,11 +899,179 @@ if ($("#installBtn")) {
   };
 }
 
-// Cursor-tracking holographic spotlight on cards
-document.addEventListener("pointermove", e => {
-  const card = e.target.closest?.(".card, .sync-banner, .cs-sec, .fc-card");
-  if (!card) return;
-  const r = card.getBoundingClientRect();
-  card.style.setProperty("--mx", (e.clientX - r.left) + "px");
-  card.style.setProperty("--my", (e.clientY - r.top) + "px");
-}, { passive: true });
+// ------------------------------------------------------------------ Futuristic Synth UI Sound Engine (Web Audio)
+let sfxOn = localStorage.getItem("learnit_sfx") !== "off";
+let audioCtx = null;
+function syncSfxBtn() {
+  const b = $("#sfxBtn");
+  if (!b) return;
+  b.classList.toggle("on", sfxOn);
+  b.textContent = sfxOn ? "✦ SFX" : "✕ SFX";
+}
+syncSfxBtn();
+if ($("#sfxBtn")) {
+  $("#sfxBtn").onclick = () => {
+    sfxOn = !sfxOn;
+    localStorage.setItem("learnit_sfx", sfxOn ? "on" : "off");
+    syncSfxBtn();
+    if (sfxOn) playSfx("tap");
+  };
+}
+function playSfx(kind = "tap") {
+  if (!sfxOn) return;
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!audioCtx) audioCtx = new AC();
+    if (audioCtx.state === "suspended") audioCtx.resume();
+    const now = audioCtx.currentTime;
+    const tone = (freq, dur, delay = 0, type = "sine", vol = 0.035) => {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now + delay);
+      gain.gain.setValueAtTime(0.0001, now + delay);
+      gain.gain.exponentialRampToValueAtTime(vol, now + delay + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + delay + dur);
+      osc.connect(gain); gain.connect(audioCtx.destination);
+      osc.start(now + delay); osc.stop(now + delay + dur + 0.02);
+    };
+    if (kind === "tap") tone(760, 0.055, 0, "triangle", 0.022);
+    else if (kind === "ok") { tone(587.3, 0.11, 0, "sine", 0.04); tone(880, 0.16, 0.07, "sine", 0.045); }
+    else if (kind === "bad") { tone(240, 0.14, 0, "sawtooth", 0.028); tone(190, 0.18, 0.08, "triangle", 0.03); }
+    else if (kind === "win") { [523.2, 659.2, 783.9, 1046.5].forEach((f, i) => tone(f, 0.2, i * 0.075, "sine", 0.045)); }
+  } catch {}
+}
+document.addEventListener("click", e => {
+  if (e.target.closest?.(".btn, .tab, .node:not(.locked), .opt, .fc-card, #chatFab")) playSfx("tap");
+});
+
+// ------------------------------------------------------------------ Holographic Cursor Spotlight, 3D Tilt & Magnetic Pull
+const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+const canHover = window.matchMedia?.("(hover: hover) and (pointer: fine)")?.matches;
+
+if (!reduceMotion && canHover) {
+  let tiltedEl = null;
+  let magEl = null;
+
+  document.addEventListener("pointermove", e => {
+    const spot = e.target.closest?.(".card, .sync-banner, .cs-sec, .fc-card, .unit");
+    if (spot) {
+      const r = spot.getBoundingClientRect();
+      spot.style.setProperty("--mx", (e.clientX - r.left) + "px");
+      spot.style.setProperty("--my", (e.clientY - r.top) + "px");
+    }
+
+    const tiltTarget = e.target.closest?.(".course, .fc-card, .unit");
+    if (tiltedEl && tiltedEl !== tiltTarget) {
+      tiltedEl.style.transform = "";
+      tiltedEl = null;
+    }
+    if (tiltTarget) {
+      const r = tiltTarget.getBoundingClientRect();
+      const px = (e.clientX - r.left) / r.width - 0.5;
+      const py = (e.clientY - r.top) / r.height - 0.5;
+      const rx = (-py * 7).toFixed(2);
+      const ry = (px * 8).toFixed(2);
+      tiltTarget.style.transform = `perspective(900px) rotateX(${rx}deg) rotateY(${ry}deg) translateY(-4px)`;
+      tiltedEl = tiltTarget;
+    }
+
+    const magTarget = e.target.closest?.("#chatFab");
+    if (magEl && magEl !== magTarget) {
+      magEl.style.transform = "";
+      magEl = null;
+    }
+    if (magTarget) {
+      const r = magTarget.getBoundingClientRect();
+      const dx = ((e.clientX - (r.left + r.width / 2)) * 0.18).toFixed(1);
+      const dy = ((e.clientY - (r.top + r.height / 2)) * 0.18).toFixed(1);
+      magTarget.style.transform = `translate(${dx}px, ${dy}px) scale(1.05)`;
+      magEl = magTarget;
+    }
+  }, { passive: true });
+
+  document.addEventListener("pointerleave", () => {
+    if (tiltedEl) { tiltedEl.style.transform = ""; tiltedEl = null; }
+    if (magEl) { magEl.style.transform = ""; magEl = null; }
+  });
+}
+
+// ------------------------------------------------------------------ Live Interactive Neural Mesh Canvas Background
+(function initNeuralCanvas() {
+  if (reduceMotion) return;
+  const canvas = $("#fxCanvas");
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  let W = 0, H = 0, nodes = [], raf = null;
+  const mouse = { x: -9999, y: -9999 };
+  const isLight = () => window.matchMedia?.("(prefers-color-scheme: light)")?.matches;
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.floor(W * dpr);
+    canvas.height = Math.floor(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const count = W < 640 ? 24 : 46;
+    nodes = Array.from({ length: count }, () => ({
+      x: Math.random() * W,
+      y: Math.random() * H,
+      vx: (Math.random() - 0.5) * 0.38,
+      vy: (Math.random() - 0.5) * 0.38,
+      r: 1.2 + Math.random() * 1.6,
+      hue: Math.random() > 0.45 ? "0,245,212" : "124,92,255"
+    }));
+  }
+
+  window.addEventListener("resize", resize, { passive: true });
+  window.addEventListener("pointermove", e => { mouse.x = e.clientX; mouse.y = e.clientY; }, { passive: true });
+  window.addEventListener("pointerleave", () => { mouse.x = -9999; mouse.y = -9999; });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && raf) { cancelAnimationFrame(raf); raf = null; }
+    else if (!document.hidden && !raf) draw();
+  });
+
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    const light = isLight();
+    const maxDist = W < 640 ? 115 : 150;
+    for (let i = 0; i < nodes.length; i++) {
+      const a = nodes[i];
+      a.x += a.vx; a.y += a.vy;
+      if (a.x < 0 || a.x > W) a.vx *= -1;
+      if (a.y < 0 || a.y > H) a.vy *= -1;
+
+      const mdx = a.x - mouse.x, mdy = a.y - mouse.y;
+      const md = Math.hypot(mdx, mdy);
+      if (md < 140 && md > 1) {
+        a.x += (mdx / md) * 0.65;
+        a.y += (mdy / md) * 0.65;
+      }
+
+      for (let j = i + 1; j < nodes.length; j++) {
+        const b = nodes[j];
+        const dist = Math.hypot(a.x - b.x, a.y - b.y);
+        if (dist < maxDist) {
+          const alpha = (1 - dist / maxDist) * (light ? 0.16 : 0.24);
+          ctx.strokeStyle = `rgba(0,245,212,${alpha.toFixed(3)})`;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+        }
+      }
+
+      ctx.fillStyle = `rgba(${a.hue},${light ? 0.45 : 0.72})`;
+      ctx.beginPath();
+      ctx.arc(a.x, a.y, a.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    raf = requestAnimationFrame(draw);
+  }
+
+  resize();
+  draw();
+})();

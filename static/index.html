@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>LearnIt</title>
-<meta name="theme-color" content="#070b18">
+<title>LearnIt — Neural Learning OS</title>
+<meta name="theme-color" content="#040818">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="LearnIt">
@@ -12,28 +12,43 @@
 <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
 <link rel="apple-touch-icon" href="/icons/icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@500;700&family=JetBrains+Mono:wght@500&family=Sora:wght@600;800&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@500;700&family=JetBrains+Mono:wght@500;700&family=Orbitron:wght@600;800&family=Sora:wght@600;800&display=swap">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
 <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
 <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"></script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<canvas id="fxCanvas" aria-hidden="true"></canvas>
+<div class="aurora" aria-hidden="true"><i class="orb a"></i><i class="orb b"></i><i class="orb c"></i></div>
+<div class="scanlines" aria-hidden="true"></div>
+
 <header id="top">
-  <a class="logo" href="#/"><svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6b88ff"/><stop offset="1" stop-color="#2dd4bf"/></linearGradient></defs><rect width="32" height="32" rx="9" fill="url(#lg)"/><path d="M10 11.5h8.5a4.5 4.5 0 0 1 0 9H12m0 0 3-3m-3 3 3 3" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Learn<em>It</em></span></a>
-  <div class="pills"><span id="streak" class="pill"><i></i>0 day streak</span><span id="xp" class="pill"><i class="x"></i>0 XP</span><button id="installBtn" class="pill install-pill hidden" type="button" title="Install LearnIt as an app">⬇ Install</button><button id="authBtn" class="pill auth-pill" type="button">Sign in</button></div>
+  <a class="logo" href="#/">
+    <span class="logo-ring">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c5cff"/><stop offset="50%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#00f5d4"/></linearGradient></defs><rect width="32" height="32" rx="9" fill="url(#lg)"/><path d="M10 11.5h8.5a4.5 4.5 0 0 1 0 9H12m0 0 3-3m-3 3 3 3" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </span>
+    <span class="logo-text">Learn<em>It</em><small class="ver">OS</small></span>
+  </a>
+  <div class="pills">
+    <span id="streak" class="pill"><i></i>0 day streak</span>
+    <span id="xp" class="pill"><i class="x"></i>0 XP</span>
+    <button id="sfxBtn" class="pill sfx-pill" type="button" title="Toggle futuristic UI sound effects">✦ SFX</button>
+    <button id="installBtn" class="pill install-pill hidden" type="button" title="Install LearnIt as an app">⬇ Install</button>
+    <button id="authBtn" class="pill auth-pill" type="button">Sign in</button>
+  </div>
 </header>
 <main id="app"></main>
 
-<button id="chatFab" title="Ask the tutor">Ask the tutor</button>
+<button id="chatFab" title="Ask the AI tutor"><span class="fab-core"></span><span>Neural Tutor</span></button>
 <aside id="chatPanel" class="hidden">
   <div class="chat-head">
-    <b>Tutor</b>
-    <label class="small"><input type="checkbox" id="chatWeb"> search web</label>
-    <button id="chatClose" class="x">✕</button>
+    <div class="row" style="gap:8px"><span class="live-dot"></span><b>Neural Tutor</b></div>
+    <label class="small" style="margin:0;text-transform:none"><input type="checkbox" id="chatWeb"> web uplink</label>
+    <button id="chatClose" class="x" aria-label="Close tutor">✕</button>
   </div>
   <div id="chatLog"></div>
-  <form id="chatForm"><input id="chatInput" placeholder="Ask anything about this course…" autocomplete="off"><button>Send</button></form>
+  <form id="chatForm"><input id="chatInput" placeholder="Transmit a question about this course…" autocomplete="off"><button>Send</button></form>
 </aside>
 
 <div id="authModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="authTitle">
@@ -60,13 +75,13 @@
         <div id="authOk" class="small" style="color:var(--g);margin-top:8px;font-weight:700"></div>
         <p style="margin-top:14px"><button class="btn" id="authSubmit" style="width:100%">Sign in</button></p>
         <p style="text-align:center;margin:8px 0 0"><button type="button" class="linkbtn" id="forgotLink">Forgot password?</button></p>
-        <p class="small">Your courses, XP, streaks and mastery are saved to your account so you can continue on any device.</p>
+        <p class="small">Your courses, XP, streaks and mastery sync to your neural profile across every device.</p>
       </form>
     </div>
     <div id="authSignedIn" class="hidden">
       <p style="margin:12px 0 4px"><b id="acctName"></b></p>
       <p class="small" id="acctEmail" style="margin:0 0 14px"></p>
-      <p class="small">Your progress is automatically synced to your account across devices.</p>
+      <p class="small">Neural profile active — your courses, streaks and mastery sync automatically across devices.</p>
       <p style="margin-top:16px"><button class="btn ghost" id="logoutBtn" type="button" style="width:100%">Sign out</button></p>
     </div>
   </div>

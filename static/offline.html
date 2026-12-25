@@ -3,17 +3,18 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#070b18">
-<title>Offline — LearnIt</title>
+<meta name="theme-color" content="#040818">
+<title>Signal Lost — LearnIt</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+<div class="aurora" aria-hidden="true"><i class="orb a"></i><i class="orb b"></i></div>
 <main style="display:grid;place-items:center;min-height:100vh;padding:24px">
   <div class="card center" style="max-width:440px;width:100%">
-    <div class="eyebrow">Connection lost</div>
-    <h1 style="margin:10px 0 12px;font-size:30px">You're offline</h1>
-    <p class="small" style="margin-bottom:20px">LearnIt needs an internet connection to sync your courses, generate lessons, and talk to your AI tutor.</p>
-    <button class="btn" onclick="location.reload()">Try again</button>
+    <div class="eyebrow"><span class="live-dot" style="background:var(--r);box-shadow:0 0 10px var(--r)"></span>Uplink Offline</div>
+    <h1 style="margin:14px 0 12px;font-size:30px">Signal Lost</h1>
+    <p class="small" style="margin-bottom:20px">LearnIt requires a live connection to sync your neural profile, generate lessons, and reach the AI tutor.</p>
+    <button class="btn" onclick="location.reload()">Reconnect</button>
   </div>
 </main>
 </body>

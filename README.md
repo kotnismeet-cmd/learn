@@ -54,3 +54,14 @@ Render's free tier resets local disk storage whenever the app sleeps or redeploy
 - LearnIt includes `static/manifest.json`, `static/sw.js`, `static/offline.html`, and 192×192 / 512×512 PNG icons.
 - Open your live Render URL on Android (Chrome) or iOS (Safari) and tap **⬇ Install** (or **Add to Home Screen**) to install it full-screen.
 - To publish on Google Play, paste your live Render URL into [PWABuilder](https://www.pwabuilder.com/) to generate a signed Android `.aab` / `.apk` package.
+
+## New in v11 (Free & Immediate Hardening Pack)
+- **Cheat-Proof Server-Side Grading (`/check` & `/exam-finish`)**: Answers and explanations stay on the server in `exercise_sessions` — zero answers leaked to browser DevTools.
+- **Page-by-Page Mixed Scanned PDF OCR**: Uses `pypdfium2` + Gemini Vision to transcribe only low-text/scanned pages inside mixed PDFs (capped by `MAX_SINGLE_PDF_MB=10` and `MAX_OCR_PAGES=12` for 512 MB RAM safety).
+- **Map-Reduce Textbook Outlines**: Large textbooks (> 32,000 chars) are summarized section-by-section in parallel before building the outline so no chapters are skipped.
+- **Curriculum / Board Selector**: Align courses with CBSE, ICSE, GCSE/UK National, US Common Core, AP, IB, or General International standards.
+- **Quiz Validation & Grounded Source Quotes**: Drops malformed AI exercises automatically and attaches verified `[From your notes]` excerpts to cards and explanations.
+- **Private Admin Dashboard (`ADMIN_EMAIL`)**: Rate-limit bypass + `#/admin` overview with user/course stats, daily usage, and one-click resolution for flagged question reports.
+- **COPPA Under-13 Age Gate**: Account creation requires 13+ / parent confirmation while letting younger students learn anonymously without an email.
+- **Offline Study Mode (IndexedDB) + ⚡ Lite FX Toggle**: Caches opened courses, teaching cards, flashcards, and cheat sheets for offline reading, and auto-enables Lite FX on low-RAM phones for smooth 60 FPS.
+- **Automated Free Weekly DB Backups**: `.github/workflows/db-backup.yml` runs `pg_dump` every Sunday against your `DATABASE_URL` secret (works with Neon Free or Supabase).

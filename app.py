@@ -58,9 +58,12 @@ if IS_PG:
     import psycopg
     from psycopg.rows import dict_row
 
-MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", 50))
-MAX_FILES_PER_UPLOAD = int(os.getenv("MAX_FILES_PER_UPLOAD", 15))
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", 25))
+MAX_SINGLE_PDF_MB = int(os.getenv("MAX_SINGLE_PDF_MB", 10))
+MAX_FILES_PER_UPLOAD = int(os.getenv("MAX_FILES_PER_UPLOAD", 10))
+MAX_OCR_PAGES = int(os.getenv("MAX_OCR_PAGES", 12))
 MAX_CHARS_PER_FILE = int(os.getenv("MAX_CHARS_PER_FILE", 250_000))  # ~120 pages of text
+ADMIN_EMAILS = {e.strip().lower() for e in os.getenv("ADMIN_EMAIL", "").split(",") if e.strip()}
 PREFETCH_LESSONS = os.getenv("PREFETCH_LESSONS", "true").lower() == "true"
 CACHE_TTL_DAYS = int(os.getenv("CACHE_TTL_DAYS", 14))
 
@@ -89,7 +92,7 @@ def file_too_large(_):
 SCHEMA_SQLITE = """
 CREATE TABLE IF NOT EXISTS courses(
   id INTEGER PRIMARY KEY, topic TEXT, level TEXT, year TEXT DEFAULT 'adult',
-  goal TEXT, outline TEXT, created TEXT, owner TEXT, share_code TEXT);
+  board TEXT DEFAULT 'general', goal TEXT, outline TEXT, created TEXT, owner TEXT, share_code TEXT);
 CREATE TABLE IF NOT EXISTS sources(
   id INTEGER PRIMARY KEY, course_id INT, kind TEXT, title TEXT, url TEXT);
 CREATE TABLE IF NOT EXISTS chunks(
@@ -105,7 +108,9 @@ CREATE TABLE IF NOT EXISTS concepts(
 CREATE TABLE IF NOT EXISTS flashcards(
   course_id INT PRIMARY KEY, content TEXT, updated TEXT);
 CREATE TABLE IF NOT EXISTS reports(
-  id INTEGER PRIMARY KEY, course_id INT, uid TEXT, question TEXT, ref TEXT, reason TEXT, created TEXT);
+  id INTEGER PRIMARY KEY, course_id INT, uid TEXT, question TEXT, ref TEXT, reason TEXT, created TEXT, resolved INT DEFAULT 0);
+CREATE TABLE IF NOT EXISTS exercise_sessions(
+  sid TEXT PRIMARY KEY, course_id INT, uid TEXT, data TEXT, created TEXT);
 CREATE TABLE IF NOT EXISTS stats(
   id INTEGER PRIMARY KEY CHECK (id = 1), xp INT DEFAULT 0, streak INT DEFAULT 0, last_day TEXT);
 INSERT INTO stats(id) VALUES (1) ON CONFLICT DO NOTHING;
@@ -135,7 +140,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_uid ON sessions(uid);
 SCHEMA_PG = """
 CREATE TABLE IF NOT EXISTS courses(
   id SERIAL PRIMARY KEY, topic TEXT, level TEXT, year TEXT DEFAULT 'adult',
-  goal TEXT, outline TEXT, created TEXT, owner TEXT, share_code TEXT UNIQUE);
+  board TEXT DEFAULT 'general', goal TEXT, outline TEXT, created TEXT, owner TEXT, share_code TEXT UNIQUE);
 CREATE TABLE IF NOT EXISTS sources(
   id SERIAL PRIMARY KEY, course_id INT, kind TEXT, title TEXT, url TEXT);
 CREATE TABLE IF NOT EXISTS chunks(
@@ -150,7 +155,9 @@ CREATE TABLE IF NOT EXISTS concepts(
 CREATE TABLE IF NOT EXISTS flashcards(
   course_id INT PRIMARY KEY, content TEXT, updated TEXT);
 CREATE TABLE IF NOT EXISTS reports(
-  id SERIAL PRIMARY KEY, course_id INT, uid TEXT, question TEXT, ref TEXT, reason TEXT, created TEXT);
+  id SERIAL PRIMARY KEY, course_id INT, uid TEXT, question TEXT, ref TEXT, reason TEXT, created TEXT, resolved INT DEFAULT 0);
+CREATE TABLE IF NOT EXISTS exercise_sessions(
+  sid TEXT PRIMARY KEY, course_id INT, uid TEXT, data TEXT, created TEXT);
 CREATE TABLE IF NOT EXISTS stats(
   id INT PRIMARY KEY CHECK (id = 1), xp INT DEFAULT 0, streak INT DEFAULT 0, last_day TEXT);
 INSERT INTO stats(id) VALUES (1) ON CONFLICT DO NOTHING;
@@ -262,6 +269,8 @@ def init_db():
         conn.execute("ALTER TABLE courses ADD COLUMN IF NOT EXISTS share_code TEXT")
         conn.execute("ALTER TABLE concepts ADD COLUMN IF NOT EXISTS stage INT DEFAULT 0")
         conn.execute("ALTER TABLE concepts ADD COLUMN IF NOT EXISTS due TEXT")
+        conn.execute("ALTER TABLE courses ADD COLUMN IF NOT EXISTS board TEXT DEFAULT 'general'")
+        conn.execute("ALTER TABLE reports ADD COLUMN IF NOT EXISTS resolved INT DEFAULT 0")
         conn.commit()
         return
 
@@ -272,6 +281,8 @@ def init_db():
         ("courses", "share_code TEXT"),
         ("concepts", "stage INT DEFAULT 0"),
         ("concepts", "due TEXT"),
+        ("courses", "board TEXT DEFAULT 'general'"),
+        ("reports", "resolved INT DEFAULT 0"),
     ):
         try:
             conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col}")
@@ -370,7 +381,7 @@ def identify():
         )
         if row and row["expires"] > datetime.datetime.utcnow().isoformat():
             g.uid = row["uid"]
-            g.account = dict(email=row["email"], name=row["name"] or row["email"].split("@")[0])
+            g.account = dict(email=row["email"], name=row["name"] or row["email"].split("@")[0], is_admin=(row["email"].lower() in ADMIN_EMAILS))
         else:
             q("DELETE FROM sessions WHERE token=?", (token,), commit=True)
 
@@ -419,8 +430,15 @@ def finalize_response(resp):
     return resp
 
 
+def is_admin():
+    acct = getattr(g, "account", None)
+    return bool(acct and acct.get("is_admin"))
+
+
 def over_limit(kind):
     """True if this visitor (or their network address) used up today's quota; otherwise counts one use."""
+    if is_admin():
+        return False
     global _last_usage_prune
     day = datetime.date.today().isoformat()
     if _last_usage_prune != day:
@@ -445,6 +463,21 @@ def too_many():
 
 # ----------------------------------------------------------------------------- school year profiles
 LEVELS = {"beginner": "complete beginner", "intermediate": "intermediate", "advanced": "advanced"}
+
+# key -> (display label, board/syllabus prompt guidance)
+BOARDS = {
+    "general": ("General / International", "Follow clear, standard international school progression."),
+    "cbse": ("CBSE (NCERT)", "Align strictly with Indian CBSE / NCERT textbook scope, terminology, and exam question patterns for this grade."),
+    "icse": ("ICSE / ISC", "Align with Indian ICSE / ISC syllabus depth, structured definitions, and reasoning expectations for this grade."),
+    "gcse": ("UK National / GCSE / A-Level", "Align with UK National Curriculum / GCSE / A-Level specification terminology, command words, and mark-scheme clarity."),
+    "common_core": ("US Common Core / NGSS", "Align with US Common Core / NGSS standards, conceptual reasoning, and grade-band benchmarks."),
+    "ap": ("AP (College Board)", "Align with College Board AP course framework, key concepts, and analytical multiple-choice/application style."),
+    "ib": ("IB (PYP / MYP / DP)", "Align with International Baccalaureate inquiry-based framing, command terms, and conceptual understanding."),
+}
+
+
+def board_info(board):
+    return BOARDS.get(board or "general", BOARDS["general"])
 
 # key -> (display label, pedagogical depth/exclusion rules, use_simple_wikipedia, note_words, outline_size)
 YEARS = {
@@ -720,22 +753,54 @@ def extract_file(name, stream):
         return _extract_with_vision(img_bytes, IMAGE_MIMES[ext], f"image ({name})")
     if ext == "pdf":
         from pypdf import PdfReader
-        pdf_bytes = raw if raw is not None else stream.read()
+        max_pdf_bytes = MAX_SINGLE_PDF_MB * 1024 * 1024
+        pdf_bytes = raw if raw is not None else stream.read(max_pdf_bytes + 1)
+        if len(pdf_bytes) > max_pdf_bytes:
+            raise ValueError(f"PDF '{name}' exceeds the {MAX_SINGLE_PDF_MB} MB per-PDF limit (keeps server memory safe).")
         reader = PdfReader(io.BytesIO(pdf_bytes))
-        parts, total = [], 0
-        for page in reader.pages:
-            txt = page.extract_text() or ""
+        parts, low_text_pages, total = [], [], 0
+        for pi, page in enumerate(reader.pages):
+            txt = (page.extract_text() or "").strip()
             parts.append(txt)
             total += len(txt)
+            if len(txt) < 60:
+                low_text_pages.append(pi)
             if total >= MAX_CHARS_PER_FILE:
                 break
-        extracted = "\n\n".join(parts)[:MAX_CHARS_PER_FILE]
-        # Scanned / image-only PDF fallback via Gemini Vision
-        if len(extracted.strip()) < 80 and len(pdf_bytes) <= 15 * 1024 * 1024:
-            vision_txt = _extract_with_vision(pdf_bytes, "application/pdf", f"scanned PDF ({name})")
-            if len(vision_txt) > len(extracted.strip()):
-                return vision_txt
-        return extracted
+
+        # Page-by-page Vision OCR for scanned or mixed typed+scanned PDFs
+        if low_text_pages:
+            ocr_done = False
+            try:
+                import pypdfium2 as pdfium
+                pdf_doc = pdfium.PdfDocument(pdf_bytes)
+                try:
+                    for pi in low_text_pages[:MAX_OCR_PAGES]:
+                        if total >= MAX_CHARS_PER_FILE or pi >= len(pdf_doc):
+                            break
+                        pg = pdf_doc[pi]
+                        bmp = pg.render(scale=1.5)
+                        pil_img = bmp.to_pil().convert("RGB")
+                        img_buf = io.BytesIO()
+                        pil_img.save(img_buf, format="JPEG", quality=82, optimize=True)
+                        pil_img.close()
+                        bmp.close()
+                        pg.close()
+                        ocr_txt = _extract_with_vision(img_buf.getvalue(), "image/jpeg", f"PDF page {pi + 1} of {name}")
+                        if ocr_txt:
+                            parts[pi] = f"[Page {pi + 1}]\n{ocr_txt}"
+                            total += len(ocr_txt)
+                            ocr_done = True
+                finally:
+                    pdf_doc.close()
+            except Exception as e:
+                print("page-by-page OCR skipped:", e)
+            if not ocr_done and total < 80:
+                vision_txt = _extract_with_vision(pdf_bytes, "application/pdf", f"scanned PDF ({name})")
+                if len(vision_txt) > total:
+                    return vision_txt
+
+        return "\n\n".join(p for p in parts if p)[:MAX_CHARS_PER_FILE]
     if ext == "docx":
         import docx
         d = docx.Document(stream)
@@ -839,16 +904,17 @@ def wikipedia(topic, simple=False):
         return []
 
 
-def _fetch_web_notes(topic, level, goal, year):
+def _fetch_web_notes(topic, level, goal, year, board="general"):
     """Run Gemini Google Search study-note generation and return (title, url, notes, cites)."""
     year_label, year_guide, _, word_range, _ = year_info(year)
+    board_label, board_guide = board_info(board)
     notes, cites = ask(
         "You are a concise research assistant building age-appropriate study notes from current web sources. "
-        "Strictly match depth, scope, and vocabulary to the learner's school year — never include "
+        "Strictly match depth, scope, and vocabulary to the learner's school year and curriculum board — never include "
         "advanced concepts or jargon that belong to higher grades.",
         f"Research '{topic}' for a learner in {year_label} ({LEVELS.get(level, level)} level; "
-        f"goal: {goal or 'general mastery'}).\n"
-        f"Depth & curriculum guidelines: {year_guide}\n\n"
+        f"curriculum/board: {board_label}; goal: {goal or 'general mastery'}).\n"
+        f"Depth & curriculum guidelines: {year_guide} {board_guide}\n\n"
         f"Search the web for {year_label}-level explanations of '{topic}'. "
         "Write clear, factual study notes covering only what someone in this year needs to know: "
         "key definitions, core ideas, how things work at this level, simple worked examples, and common mistakes. "
@@ -900,13 +966,13 @@ def _save_cached_research(topic, year, level, sources_list, outline=None):
     )
 
 
-def gather_web_research(topic, level, goal, year="adult"):
+def gather_web_research(topic, level, goal, year="adult", board="general"):
     """Fetch Wikipedia + Gemini web search IN PARALLEL. Returns list of dicts: {kind,title,url,text}."""
     _, _, use_simple_wiki, _, _ = year_info(year)
     results = []
     with ThreadPoolExecutor(max_workers=2) as pool:
         wiki_fut = pool.submit(wikipedia, topic, use_simple_wiki)
-        ai_fut = pool.submit(_fetch_web_notes, topic, level, goal, year)
+        ai_fut = pool.submit(_fetch_web_notes, topic, level, goal, year, board)
         for title, url, text in wiki_fut.result():
             results.append(dict(kind="web", title=title, url=url, text=text))
         try:
@@ -934,8 +1000,8 @@ def store_web_items(course_id, items):
     return found
 
 
-def research_web(course_id, topic, level, goal, year="adult"):
-    items = gather_web_research(topic, level, goal, year)
+def research_web(course_id, topic, level, goal, year="adult", board="general"):
+    items = gather_web_research(topic, level, goal, year, board)
     return store_web_items(course_id, items)
 
 
@@ -980,22 +1046,51 @@ def context_block(chunks):
 
 
 # ----------------------------------------------------------------------------- course building & lesson prefetch
-def build_outline(course_id, topic, level, goal, year="adult"):
+def _summarize_section(idx, text, topic, year_label):
+    summary, _ = ask(
+        "Summarize the chapters, key headings, definitions, and core topics present in this section of study material. "
+        "Be concise (bullet points, max 180 words).",
+        f"Topic: {topic} | School year: {year_label} | Section {idx + 1}:\n{text[:14000]}",
+        max_tokens=450,
+    )
+    return f"=== Section {idx + 1} ===\n{summary}"
+
+
+def build_outline(course_id, topic, level, goal, year="adult", board="general"):
     year_label, year_guide, _, _, outline_size = year_info(year)
+    board_label, board_guide = board_info(board)
     rows = q("SELECT text FROM chunks WHERE course_id=?", (course_id,))
-    sample, total = [], 0
-    step = max(1, len(rows) // 30)
-    for r in rows[::step]:
-        if total > 28000:
-            break
-        sample.append(r["text"])
-        total += len(r["text"])
+    all_texts = [r["text"] for r in rows]
+    total_chars = sum(len(t) for t in all_texts)
+
+    # Map-Reduce outline for large textbooks (> 32,000 chars) so every chapter is represented
+    if total_chars > 32000 and len(all_texts) >= 12:
+        n_sections = min(6, max(3, total_chars // 22000))
+        chunk_per_sec = max(1, (len(all_texts) + n_sections - 1) // n_sections)
+        sections = [
+            "\n\n".join(all_texts[i:i + chunk_per_sec])
+            for i in range(0, len(all_texts), chunk_per_sec)
+        ][:6]
+        with ThreadPoolExecutor(max_workers=min(4, len(sections))) as pool:
+            futs = [pool.submit(_summarize_section, i, sec, topic, year_label) for i, sec in enumerate(sections)]
+            material_text = "\n\n".join(f.result() for f in futs)
+    else:
+        sample, total = [], 0
+        step = max(1, len(all_texts) // 30)
+        for t in all_texts[::step]:
+            if total > 28000:
+                break
+            sample.append(t)
+            total += len(t)
+        material_text = "\n".join(sample)
+
     return ask_json(
         "You are an expert curriculum designer who builds Duolingo-style courses: short, focused, bite-sized lessons. "
-        "Strictly keep every unit and lesson scoped to the learner's school year.",
-        f"Topic: {topic}\nSchool year: {year_label}\nDepth guidelines: {year_guide}\n"
+        "Strictly keep every unit and lesson scoped to the learner's school year and curriculum board.",
+        f"Topic: {topic}\nSchool year: {year_label}\nCurriculum/Board: {board_label}\n"
+        f"Depth guidelines: {year_guide} {board_guide}\n"
         f"Skill level: {LEVELS.get(level, level)}\nGoal: {goal or 'solid mastery'}\n\n"
-        f"Source material:\n{chr(10).join(sample)}\n\n"
+        f"Source material:\n{material_text}\n\n"
         'Design a course as JSON: {"title": str, "description": str, "units": [{"title": str, "summary": str, '
         '"lessons": [{"title": str, "goal": str}]}]}. '
         f"{outline_size}, ordered from easiest to hardest. Each lesson teaches ONE small idea appropriate for {year_label} "
@@ -1010,6 +1105,199 @@ EXERCISE_SPEC = """Each exercise is an object with a "concept" (short tag, 2-4 w
 - {"type":"fill","q":str containing ___ for the blank,"answer":str,"accept":[alternative accepted answers]}
 - {"type":"order","q":str (e.g. 'Put the steps in order'),"items":[3-6 strings in the CORRECT order]}
 - {"type":"match","q":str,"pairs":[[left,right], ... 3-5 pairs]}"""
+
+def _norm_ans(s):
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", "", str(s or "").lower())).strip()
+
+
+def _best_source_quote(text, chunks):
+    """Find the most relevant source chunk and return {title, quote} for grounded citations."""
+    if not chunks:
+        return None
+    words = {w for w in re.findall(r"[a-z0-9]{3,}", str(text or "").lower()) if w not in STOP}
+    if not words:
+        return None
+    best_ch, best_score = None, 0
+    for ch in chunks:
+        cwords = set(re.findall(r"[a-z0-9]{3,}", ch["text"].lower()))
+        score = len(words & cwords)
+        if score > best_score:
+            best_score, best_ch = score, ch
+    if not best_ch or best_score < 2:
+        return None
+    # Pick the single sentence inside best_ch with highest word overlap
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", best_ch["text"].replace("\n", " ")) if len(s.strip()) >= 25]
+    quote = best_ch["text"].replace("\n", " ").strip()[:160]
+    if sents:
+        best_s = max(sents, key=lambda s: len(words & set(re.findall(r"[a-z0-9]{3,}", s.lower()))))
+        quote = best_s[:170] + ("…" if len(best_s) > 170 else "")
+    return {"title": best_ch["title"], "quote": quote}
+
+
+def _validate_exercises(raw_list, chunks=None):
+    """Filter out malformed AI exercises and attach verified source quotes."""
+    clean = []
+    for ex in raw_list or []:
+        if not isinstance(ex, dict) or not ex.get("q"):
+            continue
+        t = ex.get("type")
+        item = {
+            "type": t,
+            "q": str(ex["q"]).strip(),
+            "concept": str(ex.get("concept") or "general").strip()[:80],
+            "explain": str(ex.get("explain") or "").strip(),
+        }
+        if t == "mcq":
+            opts = [str(o).strip() for o in (ex.get("options") or []) if str(o).strip()]
+            ans = ex.get("answer")
+            if len(opts) < 2 or not isinstance(ans, int) or not (0 <= ans < len(opts)):
+                continue
+            item["options"] = opts
+            item["answer"] = ans
+        elif t == "tf":
+            ans = ex.get("answer")
+            if isinstance(ans, str):
+                ans = ans.strip().lower() == "true"
+            if not isinstance(ans, bool):
+                continue
+            item["answer"] = ans
+        elif t == "fill":
+            ans = str(ex.get("answer") or "").strip()
+            if not ans:
+                continue
+            item["answer"] = ans
+            item["accept"] = [str(a).strip() for a in (ex.get("accept") or []) if str(a).strip()]
+        elif t == "num":
+            try:
+                ans = float(str(ex.get("answer")).replace(",", ""))
+            except Exception:
+                continue
+            item["answer"] = ans
+            item["unit"] = str(ex.get("unit") or "").strip()
+            try:
+                item["tolerance"] = float(ex.get("tolerance") or 0)
+            except Exception:
+                item["tolerance"] = 0
+        elif t == "order":
+            items = [str(x).strip() for x in (ex.get("items") or []) if str(x).strip()]
+            if len(items) < 2:
+                continue
+            item["items"] = items
+        elif t == "match":
+            pairs = [
+                [str(p[0]).strip(), str(p[1]).strip()]
+                for p in (ex.get("pairs") or [])
+                if isinstance(p, (list, tuple)) and len(p) >= 2 and str(p[0]).strip() and str(p[1]).strip()
+            ]
+            if len(pairs) < 2:
+                continue
+            item["pairs"] = pairs
+        else:
+            continue
+        if chunks:
+            src = _best_source_quote(f"{item['q']} {item['explain']}", chunks)
+            if src:
+                item["source"] = src
+        clean.append(item)
+    return clean
+
+
+def _answer_text(ex):
+    t = ex.get("type")
+    if t == "mcq":
+        return ex["options"][ex["answer"]]
+    if t == "tf":
+        return "True" if ex["answer"] else "False"
+    if t == "order":
+        return "  ".join(f"{i + 1}. {x}" for i, x in enumerate(ex["items"]))
+    if t == "match":
+        return "; ".join(f"{p[0]} → {p[1]}" for p in ex["pairs"])
+    if t == "num":
+        unit = f" {ex['unit']}" if ex.get("unit") else ""
+        return f"{ex['answer']}{unit}"
+    return str(ex.get("answer") or "")
+
+
+def _grade_exercise(ex, response):
+    t = ex.get("type")
+    if t == "mcq":
+        try:
+            return int(response) == int(ex["answer"])
+        except Exception:
+            return False
+    if t == "tf":
+        return str(response).strip().lower() == ("true" if ex["answer"] else "false")
+    if t == "fill":
+        accepted = [_norm_ans(ex["answer"])] + [_norm_ans(a) for a in (ex.get("accept") or [])]
+        return _norm_ans(response) in accepted
+    if t == "num":
+        try:
+            v = float(str(response).replace(",", "").strip())
+            a = float(ex["answer"])
+            tol = float(ex.get("tolerance") or 0)
+            if tol <= 0:
+                tol = abs(a) * 0.01
+            return abs(v - a) <= tol + 1e-9
+        except Exception:
+            return False
+    if t == "order":
+        if not isinstance(response, list):
+            return False
+        return [str(x).strip() for x in response] == ex["items"]
+    if t == "match":
+        if not isinstance(response, dict):
+            return False
+        expected = {p[0]: p[1] for p in ex["pairs"]}
+        return len(response) == len(expected) and all(str(response.get(k, "")).strip() == v for k, v in expected.items())
+    return False
+
+
+def _prepare_client_session(course_id, exercises, exam=False):
+    """Store answers server-side in exercise_sessions and return (sid, sanitized_exercises) with zero answers leaked."""
+    sid = secrets.token_hex(16)
+    now = datetime.datetime.utcnow()
+    cutoff = (now - datetime.timedelta(days=2)).isoformat()
+    q("DELETE FROM exercise_sessions WHERE created < ?", (cutoff,), commit=True)
+
+    stored = []
+    public = []
+    for idx, ex in enumerate(exercises):
+        ex_copy = json.loads(json.dumps(ex))
+        pub = {"qidx": idx, "type": ex_copy["type"], "q": ex_copy["q"], "concept": ex_copy.get("concept", "general")}
+        t = ex_copy["type"]
+        if t == "mcq":
+            # Shuffle options server-side and remap correct index
+            indexed = list(enumerate(ex_copy["options"]))
+            random.shuffle(indexed)
+            new_opts = [opt for _, opt in indexed]
+            new_ans = next(ni for ni, (oi, _) in enumerate(indexed) if oi == ex_copy["answer"])
+            ex_copy["options"] = new_opts
+            ex_copy["answer"] = new_ans
+            pub["options"] = new_opts
+        elif t == "num":
+            pub["unit"] = ex_copy.get("unit", "")
+        elif t == "order":
+            shuffled = list(ex_copy["items"])
+            random.shuffle(shuffled)
+            pub["items"] = shuffled
+        elif t == "match":
+            lefts = [p[0] for p in ex_copy["pairs"]]
+            rights = [p[1] for p in ex_copy["pairs"]]
+            random.shuffle(lefts)
+            random.shuffle(rights)
+            pub["left"] = lefts
+            pub["right"] = rights
+        stored.append(ex_copy)
+        public.append(pub)
+
+    payload = {"exam": bool(exam), "exercises": stored, "answers": {}}
+    q(
+        "INSERT INTO exercise_sessions(sid,course_id,uid,data,created) VALUES (?,?,?,?,?)",
+        (sid, course_id, g.uid, json.dumps(payload), now.isoformat()),
+        commit=True,
+    )
+    return sid, public
+
 
 _lesson_locks_guard = threading.Lock()
 _lesson_locks = {}
@@ -1042,22 +1330,29 @@ def gen_lesson(course_id, unit, idx, force=False):
         if not c:
             raise ValueError("Course not found")
         year_label, year_guide, _, _, _ = year_info(c["year"])
+        board_label, board_guide = board_info(c["board"] if "board" in c.keys() else "general")
         outline = json.loads(c["outline"])
         u = outline["units"][unit]
         l = u["lessons"][idx]
         chunks = retrieve(course_id, f"{c['topic']} {u['title']} {l['title']} {l['goal']}", k=6)
         data = ask_json(
             "You are a warm, concise teacher creating a Duolingo-style lesson. Use ONLY the provided material for facts "
-            "(you may add simple analogies). Strictly match reading level, vocabulary, and depth to the learner's school year — "
+            "(you may add simple analogies). Strictly match reading level, vocabulary, and depth to the learner's school year and curriculum board — "
             "leave out any advanced facts from the material that go beyond their grade.",
             f"Course: {outline['title']} | Unit: {u['title']} | Lesson: {l['title']} - {l['goal']}\n"
-            f"School year: {year_label}\nDepth guidelines: {year_guide}\nSkill level: {c['level']}\n\n"
+            f"School year: {year_label} | Curriculum/Board: {board_label}\n"
+            f"Depth guidelines: {year_guide} {board_guide}\nSkill level: {c['level']}\n\n"
             f"Material:\n{context_block(chunks)}\n\n"
             'Return JSON: {"cards":[{"title":str,"body":str,"example":str}] (3-4 teaching cards, body <= 60 words, '
             'plain text), "exercises":[...]}\n'
             f"Create 8-10 varied exercises (mix all types, mostly mcq/tf/fill, at least one order or match).\n{EXERCISE_SPEC}",
             max_tokens=4500,
         )
+        for card in data.get("cards") or []:
+            src = _best_source_quote(f"{card.get('title', '')} {card.get('body', '')}", chunks)
+            if src:
+                card["source"] = src
+        data["exercises"] = _validate_exercises(data.get("exercises"), chunks)
         data["title"] = l["title"]
         q(
             "INSERT INTO lessons(course_id,unit,idx,content) VALUES (?,?,?,?) "
@@ -1105,9 +1400,9 @@ def _next_lesson_coords(outline, unit, idx):
 
 def _purge_course(cid):
     tables = (
-        ("sources", "chunks", "lessons", "concepts", "flashcards", "reports")
+        ("sources", "chunks", "lessons", "concepts", "flashcards", "reports", "exercise_sessions")
         if IS_PG
-        else ("sources", "chunks", "chunks_fts", "lessons", "concepts", "flashcards", "reports")
+        else ("sources", "chunks", "chunks_fts", "lessons", "concepts", "flashcards", "reports", "exercise_sessions")
     )
     for t in tables:
         q(f"DELETE FROM {t} WHERE course_id=?", (cid,), commit=True)
@@ -1154,6 +1449,8 @@ def auth_register():
         return jsonify(error="Password must be at least 6 characters."), 400
     if len(password) > 128:
         return jsonify(error="Password is too long."), 400
+    if not d.get("age_confirmed"):
+        return jsonify(error="Please confirm you are 13 or older (or a parent/guardian). Under-13 learners can study anonymously without an account."), 400
     if q("SELECT 1 FROM accounts WHERE email=?", (email,), one=True):
         return jsonify(error="An account with that email already exists. Try signing in."), 409
 
@@ -1173,7 +1470,7 @@ def auth_register():
         commit=True,
     )
     token = _create_session(uid)
-    resp = jsonify(ok=True, user=dict(email=email, name=display))
+    resp = jsonify(ok=True, user=dict(email=email, name=display, is_admin=(email.lower() in ADMIN_EMAILS)))
     _set_session_cookie(resp, token)
     return resp
 
@@ -1194,7 +1491,7 @@ def auth_login():
     merged = _merge_guest_into_account(g.guest_uid, acct["uid"])
     token = _create_session(acct["uid"])
     display = acct["name"] or acct["email"].split("@")[0]
-    resp = jsonify(ok=True, user=dict(email=acct["email"], name=display), merged=merged)
+    resp = jsonify(ok=True, user=dict(email=acct["email"], name=display, is_admin=(acct["email"].lower() in ADMIN_EMAILS)), merged=merged)
     _set_session_cookie(resp, token)
     return resp
 
@@ -1331,8 +1628,10 @@ def list_courses():
         due = q("SELECT COUNT(*) AS n FROM concepts WHERE course_id=? AND due IS NOT NULL AND due <= ?",
                 (c["id"], today), one=True)["n"]
         yr = c["year"] or "adult"
+        bd = (c["board"] if "board" in c.keys() else None) or "general"
         out.append(dict(id=c["id"], title=o["title"], topic=c["topic"], level=c["level"],
-                        year=yr, year_label=year_info(yr)[0], total=total, done=done, due=due))
+                        year=yr, year_label=year_info(yr)[0], board=bd, board_label=board_info(bd)[0],
+                        total=total, done=done, due=due))
     return jsonify(out)
 
 
@@ -1341,6 +1640,7 @@ def create_course():
     topic = request.form.get("topic", "").strip()
     level = request.form.get("level", "beginner")
     year = request.form.get("year", "adult")
+    board = request.form.get("board", "general")
     goal = request.form.get("goal", "").strip()
     use_web = request.form.get("web", "true") == "true"
     urls = [u.strip() for u in request.form.get("urls", "").splitlines() if u.strip()]
@@ -1357,15 +1657,17 @@ def create_course():
     urls, files = urls[:10], files[:MAX_FILES_PER_UPLOAD]
     level = level if level in LEVELS else "beginner"
     year = year if year in YEARS else "adult"
+    board = board if board in BOARDS else "general"
+    cache_level_key = f"{level}:{board}"
     cid = q(
-        "INSERT INTO courses(topic,level,year,goal,outline,created,owner) VALUES (?,?,?,?,?,?,?)",
-        (topic[:200], level, year, goal[:300], "{}", datetime.datetime.now().isoformat(), g.uid),
+        "INSERT INTO courses(topic,level,year,board,goal,outline,created,owner) VALUES (?,?,?,?,?,?,?,?)",
+        (topic[:200], level, year, board, goal[:300], "{}", datetime.datetime.now().isoformat(), g.uid),
         returning_id=True,
     )
 
     try:
         # Fast path: reuse cached web research (and outline for standard web-only courses)
-        cached = _get_cached_research(topic, year, level) if use_web else None
+        cached = _get_cached_research(topic, year, cache_level_key) if use_web else None
         cached_web_items, cached_outline = cached if cached else (None, None)
 
         if use_web and cached_web_items and cached_outline and not files and not urls and not goal:
@@ -1383,7 +1685,7 @@ def create_course():
             for u in urls:
                 url_tasks.append((u, pool.submit(fetch_url, u)))
             if use_web and not cached_web_items:
-                web_fut = pool.submit(gather_web_research, topic, level, goal, year)
+                web_fut = pool.submit(gather_web_research, topic, level, goal, year, board)
 
             for fname, fut in file_tasks:
                 try:
@@ -1407,14 +1709,14 @@ def create_course():
         if not q("SELECT 1 FROM chunks WHERE course_id=? LIMIT 1", (cid,)):
             raise ValueError("No material found. Upload a readable file or enable web research.")
 
-        outline = build_outline(cid, topic, level, goal, year)
+        outline = build_outline(cid, topic, level, goal, year, board)
         q("UPDATE courses SET outline=? WHERE id=?", (json.dumps(outline), cid), commit=True)
 
         if use_web and web_items:
             _save_cached_research(
                 topic,
                 year,
-                level,
+                cache_level_key,
                 web_items,
                 outline if (not files and not urls and not goal) else cached_outline,
             )
@@ -1458,6 +1760,7 @@ def get_course(cid):
     sources = [dict(id=s["id"], kind=s["kind"], title=s["title"], url=s["url"])
                for s in q("SELECT * FROM sources WHERE course_id=?", (cid,))]
     yr = c["year"] or "adult"
+    bd = (c["board"] if "board" in c.keys() else None) or "general"
     return jsonify(
         id=cid,
         outline=outline,
@@ -1467,6 +1770,8 @@ def get_course(cid):
         level=c["level"],
         year=yr,
         year_label=year_info(yr)[0],
+        board=bd,
+        board_label=board_info(bd)[0],
         share_code=c["share_code"],
     )
 
@@ -1496,7 +1801,7 @@ def more_sources(cid):
         for u in urls:
             url_tasks.append((u, pool.submit(fetch_url, u)))
         if extra:
-            web_fut = pool.submit(gather_web_research, f"{c['topic']} - {extra}", c["level"], "", c["year"] or "adult")
+            web_fut = pool.submit(gather_web_research, f"{c['topic']} - {extra}", c["level"], "", c["year"] or "adult", (c["board"] if "board" in c.keys() else "general") or "general")
 
         for fname, fut in file_tasks:
             try:
@@ -1516,7 +1821,7 @@ def more_sources(cid):
     if n > 0:
         if rebuild:
             try:
-                outline = build_outline(cid, c["topic"], c["level"], c["goal"], c["year"] or "adult")
+                outline = build_outline(cid, c["topic"], c["level"], c["goal"], c["year"] or "adult", (c["board"] if "board" in c.keys() else "general") or "general")
                 q("DELETE FROM lessons WHERE course_id=?", (cid,), commit=True)
                 q("DELETE FROM flashcards WHERE course_id=?", (cid,), commit=True)
                 q("UPDATE courses SET outline=? WHERE id=?", (json.dumps(outline), cid), commit=True)
@@ -1556,7 +1861,8 @@ def get_lesson(cid, unit, idx):
             nxt = _next_lesson_coords(json.loads(c["outline"]), unit, idx)
             if nxt:
                 _prefetch_lesson_bg(cid, nxt[0], nxt[1])
-        return jsonify(data)
+        sid, pub_ex = _prepare_client_session(cid, data.get("exercises") or [], exam=False)
+        return jsonify(title=data.get("title", ""), cards=data.get("cards") or [], exercises=pub_ex, sid=sid)
     except Exception as e:
         return jsonify(error=str(e)), 500
 
@@ -1566,7 +1872,9 @@ def regen_lesson(cid, unit, idx):
     if over_limit("lesson"):
         return too_many()
     try:
-        return jsonify(gen_lesson(cid, unit, idx, force=True))
+        data = gen_lesson(cid, unit, idx, force=True)
+        sid, pub_ex = _prepare_client_session(cid, data.get("exercises") or [], exam=False)
+        return jsonify(title=data.get("title", ""), cards=data.get("cards") or [], exercises=pub_ex, sid=sid)
     except Exception as e:
         return jsonify(error=str(e)), 500
 
@@ -1638,10 +1946,13 @@ def quiz(cid):
     query = focus or " ".join(weak) or " ".join(lesson_titles[:6])
     chunks = retrieve(cid, f"{c['topic']} {query}", k=7)
     try:
+        exam_mode = bool((request.json or {}).get("exam"))
+        board_label, board_guide = board_info(c["board"] if "board" in c.keys() else "general")
         data = ask_json(
             "You are an exam writer creating a mastery quiz. Base every question on the material provided, "
-            "and strictly match the reading level and difficulty to the learner's school year.",
-            f"Course: {outline['title']}\nSchool year: {year_label}\nDepth guidelines: {year_guide}\n"
+            "and strictly match the reading level, curriculum board, and difficulty to the learner's school year.",
+            f"Course: {outline['title']}\nSchool year: {year_label} | Curriculum/Board: {board_label}\n"
+            f"Depth guidelines: {year_guide} {board_guide}\n"
             f"Skill level: {c['level']}\n"
             f"Weak concepts to emphasise (about half the questions): {weak or 'none yet - cover broadly'}\n"
             f"Focus request: {focus or 'none'}\nTopics covered: {', '.join(lesson_titles)}\n\n"
@@ -1650,7 +1961,9 @@ def quiz(cid):
             f"Include at least two simple scenario/reasoning questions suited to this age group.\n{EXERCISE_SPEC}",
             max_tokens=4500,
         )
-        return jsonify(data)
+        valid_ex = _validate_exercises(data.get("exercises"), chunks)
+        sid, pub_ex = _prepare_client_session(cid, valid_ex, exam=exam_mode)
+        return jsonify(exercises=pub_ex, sid=sid)
     except Exception as e:
         return jsonify(error=str(e)), 500
 
@@ -1672,9 +1985,10 @@ def chat(cid):
     chunks = retrieve(cid, history[-1]["content"] + " " + c["topic"], k=5)
     weak = [r["name"] for r in q(
         "SELECT name FROM concepts WHERE course_id=? AND wrong>0 ORDER BY wrong DESC LIMIT 5", (cid,))]
+    board_label, board_guide = board_info(c["board"] if "board" in c.keys() else "general")
     system = (
-        f"You are a friendly, Socratic tutor helping a learner in {year_label} ({c['level']} level) master '{c['topic']}'.\n"
-        f"Depth & reading-level guidelines: {year_guide}\n"
+        f"You are a friendly, Socratic tutor helping a learner in {year_label} ({board_label}, {c['level']} level) master '{c['topic']}'.\n"
+        f"Depth & reading-level guidelines: {year_guide} {board_guide}\n"
         "Never overwhelm the learner with details above their school year.\n"
         "Ground answers in the study material below and cite it like [S1]. If the material doesn't cover "
         + ("the question, use web search and say so.\n" if use_web else "the question, say so, then answer cautiously from general knowledge.\n")
@@ -1721,7 +2035,9 @@ def revise(cid):
             f"{EXERCISE_SPEC}",
             max_tokens=4000,
         )
-        return jsonify(empty=False, exercises=data.get("exercises", []))
+        valid_ex = _validate_exercises(data.get("exercises"), chunks)
+        sid, pub_ex = _prepare_client_session(cid, valid_ex, exam=False)
+        return jsonify(empty=False, exercises=pub_ex, sid=sid)
     except Exception as e:
         return jsonify(error=str(e)), 500
 
@@ -1821,8 +2137,8 @@ def clone_shared_course(code):
     if q("SELECT COUNT(*) AS n FROM courses WHERE owner=?", (g.uid,), one=True)["n"] >= MAX_COURSES:
         return jsonify(error=f"You can keep up to {MAX_COURSES} courses. Delete one to make room."), 400
     new_cid = q(
-        "INSERT INTO courses(topic,level,year,goal,outline,created,owner) VALUES (?,?,?,?,?,?,?)",
-        (src["topic"], src["level"], src["year"] or "adult", src["goal"], src["outline"],
+        "INSERT INTO courses(topic,level,year,board,goal,outline,created,owner) VALUES (?,?,?,?,?,?,?,?)",
+        (src["topic"], src["level"], src["year"] or "adult", (src["board"] if "board" in src.keys() else "general") or "general", src["goal"], src["outline"],
          datetime.datetime.now().isoformat(), g.uid),
         returning_id=True,
     )
@@ -1864,6 +2180,127 @@ def clone_shared_course(code):
             )
     conn.commit()
     return jsonify(id=new_cid)
+
+
+
+
+@app.route("/api/courses/<int:cid>/check", methods=["POST"])
+def check_answer(cid):
+    """Cheat-proof server-side grading for a single exercise in an active session."""
+    d = request.json or {}
+    sid = str(d.get("sid") or "")
+    try:
+        qidx = int(d.get("qidx"))
+    except Exception:
+        return jsonify(error="Invalid question index."), 400
+    row = q(
+        "SELECT data FROM exercise_sessions WHERE sid=? AND course_id=? AND uid=?",
+        (sid, cid, g.uid),
+        one=True,
+    )
+    if not row:
+        return jsonify(error="Session expired. Please restart this lesson or quiz."), 404
+    sess = json.loads(row["data"])
+    exercises = sess.get("exercises") or []
+    if not (0 <= qidx < len(exercises)):
+        return jsonify(error="Question not found."), 404
+    ex = exercises[qidx]
+    response = d.get("response")
+    ok = _grade_exercise(ex, response)
+
+    if sess.get("exam"):
+        # Record answer without revealing correctness until exam ends
+        sess.setdefault("answers", {})[str(qidx)] = {"response": response, "ok": ok}
+        q("UPDATE exercise_sessions SET data=? WHERE sid=?", (json.dumps(sess), sid), commit=True)
+        return jsonify(saved=True)
+
+    return jsonify(
+        ok=ok,
+        correct_text=_answer_text(ex),
+        correct_value=ex.get("answer") if ex.get("type") in ("mcq", "tf") else None,
+        explain=ex.get("explain", ""),
+        source=ex.get("source"),
+    )
+
+
+@app.route("/api/courses/<int:cid>/exam-finish", methods=["POST"])
+def exam_finish(cid):
+    """Finalize a timed exam server-side and reveal score + missed questions."""
+    d = request.json or {}
+    sid = str(d.get("sid") or "")
+    row = q(
+        "SELECT data FROM exercise_sessions WHERE sid=? AND course_id=? AND uid=?",
+        (sid, cid, g.uid),
+        one=True,
+    )
+    if not row:
+        return jsonify(error="Exam session expired."), 404
+    sess = json.loads(row["data"])
+    exercises = sess.get("exercises") or []
+    saved = sess.get("answers") or {}
+    results, missed = [], []
+    correct_first = 0
+    for i, ex in enumerate(exercises):
+        rec = saved.get(str(i))
+        ok = bool(rec and rec.get("ok"))
+        results.append({"concept": ex.get("concept") or "general", "correct": ok})
+        if ok:
+            correct_first += 1
+        else:
+            missed.append({
+                "q": ex["q"],
+                "concept": ex.get("concept") or "general",
+                "correct_text": _answer_text(ex),
+                "explain": ex.get("explain", ""),
+                "source": ex.get("source"),
+            })
+    score = round(100 * correct_first / max(1, len(exercises)))
+    xp = correct_first * 10 + 10
+    q("DELETE FROM exercise_sessions WHERE sid=?", (sid,), commit=True)
+    return jsonify(score=score, correct_first=correct_first, xp=xp, results=results, missed=missed)
+
+
+@app.route("/api/admin/overview")
+def admin_overview():
+    if not is_admin():
+        return jsonify(error="Forbidden"), 403
+    today = datetime.date.today().isoformat()
+    counts = {
+        "users": q("SELECT COUNT(*) AS n FROM users", one=True)["n"],
+        "accounts": q("SELECT COUNT(*) AS n FROM accounts", one=True)["n"],
+        "courses": q("SELECT COUNT(*) AS n FROM courses", one=True)["n"],
+        "lessons": q("SELECT COUNT(*) AS n FROM lessons", one=True)["n"],
+        "open_reports": q("SELECT COUNT(*) AS n FROM reports WHERE COALESCE(resolved, 0)=0", one=True)["n"],
+        "db": "postgres" if IS_PG else "sqlite",
+        "model": MODEL,
+    }
+    usage_rows = q(
+        "SELECT kind, SUM(n) AS total FROM usage WHERE day=? AND k NOT LIKE 'ip:%' GROUP BY kind",
+        (today,),
+    )
+    usage_today = {r["kind"]: int(r["total"] or 0) for r in usage_rows}
+    reports = [
+        dict(
+            id=r["id"],
+            course_id=r["course_id"],
+            question=r["question"],
+            ref=r["ref"],
+            reason=r["reason"],
+            created=r["created"],
+        )
+        for r in q(
+            "SELECT * FROM reports WHERE COALESCE(resolved, 0)=0 ORDER BY id DESC LIMIT 50"
+        )
+    ]
+    return jsonify(counts=counts, usage_today=usage_today, reports=reports)
+
+
+@app.route("/api/admin/reports/<int:rid>/resolve", methods=["POST"])
+def admin_resolve_report(rid):
+    if not is_admin():
+        return jsonify(error="Forbidden"), 403
+    q("UPDATE reports SET resolved=1 WHERE id=?", (rid,), commit=True)
+    return jsonify(ok=True)
 
 
 if __name__ == "__main__":

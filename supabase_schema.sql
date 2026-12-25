@@ -1,12 +1,12 @@
--- LearnIt schema for Supabase (PostgreSQL)
--- app.py creates/migrates these tables automatically on startup when DATABASE_URL is set,
--- or you can paste and run this file in Supabase -> SQL Editor.
+-- LearnIt v11 schema for PostgreSQL (Neon Free or Supabase)
+-- app.py creates and migrates all tables automatically on startup when DATABASE_URL is set.
 
 CREATE TABLE IF NOT EXISTS courses(
   id SERIAL PRIMARY KEY,
   topic TEXT,
   level TEXT,
   year TEXT DEFAULT 'adult',
+  board TEXT DEFAULT 'general',
   goal TEXT,
   outline TEXT,
   created TEXT,
@@ -64,6 +64,15 @@ CREATE TABLE IF NOT EXISTS reports(
   question TEXT,
   ref TEXT,
   reason TEXT,
+  created TEXT,
+  resolved INT DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS exercise_sessions(
+  sid TEXT PRIMARY KEY,
+  course_id INT,
+  uid TEXT,
+  data TEXT,
   created TEXT
 );
 
@@ -131,3 +140,4 @@ CREATE INDEX IF NOT EXISTS idx_chunks_tsv ON chunks USING GIN(tsv);
 CREATE INDEX IF NOT EXISTS idx_lessons_course ON lessons(course_id);
 CREATE INDEX IF NOT EXISTS idx_concepts_course ON concepts(course_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_uid ON sessions(uid);
+CREATE INDEX IF NOT EXISTS idx_ex_sessions_course ON exercise_sessions(course_id);

@@ -33,7 +33,7 @@ from google.genai import types
 import requests
 from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
-from flask import Flask, Response, g, jsonify, request, send_from_directory
+from flask import Flask, Response, g, has_app_context, jsonify, request, send_from_directory
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -416,6 +416,8 @@ def _account_plan_active(row):
 
 
 def is_pro():
+    if not has_app_context():
+        return False
     acct = getattr(g, "account", None)
     return bool(acct and (acct.get("is_admin") or acct.get("plan") == "pro"))
 
@@ -560,6 +562,8 @@ def finalize_response(resp):
 
 
 def is_admin():
+    if not has_app_context():
+        return False
     acct = getattr(g, "account", None)
     return bool(acct and acct.get("is_admin"))
 
@@ -727,7 +731,7 @@ def ask(system, user=None, messages=None, max_tokens=3000, web=False, json_mode=
         cfg["response_mime_type"] = "application/json"
     config = types.GenerateContentConfig(**cfg)
 
-    primary = PRO_MODEL if (getattr(g, "account", None) and is_pro()) else MODEL
+    primary = PRO_MODEL if is_pro() else MODEL
     models_to_try = []
     for m in [primary, MODEL] + FALLBACK_MODELS:
         if m and m not in models_to_try:
@@ -866,7 +870,7 @@ def _extract_with_vision(data, mime_type, label):
         types.Part.from_text(text=prompt),
     ]
     config = types.GenerateContentConfig(max_output_tokens=4000)
-    primary = PRO_MODEL if (getattr(g, "account", None) and is_pro()) else MODEL
+    primary = PRO_MODEL if is_pro() else MODEL
     models_to_try = []
     for m in [primary, MODEL] + FALLBACK_MODELS:
         if m and m not in models_to_try:

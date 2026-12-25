@@ -49,3 +49,8 @@ Render's free tier resets local disk storage whenever the app sleeps or redeploy
 - **Flashcards & Printable Cheat Sheet**: Dedicated **Cards** tab with flip cards and a 1-click printable summary sheet.
 - **Shareable Course Links**: Click **Share course** to copy a link so classmates can clone the course instantly without re-running Gemini.
 - **Password Reset**: Self-service "Forgot password?" flow supporting Resend (`RESEND_API_KEY`) or SMTP (`SMTP_HOST`).
+
+## Install as a Mobile App (PWA)
+- LearnIt includes `static/manifest.json`, `static/sw.js`, `static/offline.html`, and 192×192 / 512×512 PNG icons.
+- Open your live Render URL on Android (Chrome) or iOS (Safari) and tap **⬇ Install** (or **Add to Home Screen**) to install it full-screen.
+- To publish on Google Play, paste your live Render URL into [PWABuilder](https://www.pwabuilder.com/) to generate a signed Android `.aab` / `.apk` package.

@@ -394,8 +394,11 @@ def finalize_response(resp):
     if getattr(g, "new_uid", False):
         resp.set_cookie("lid", g.uid, max_age=60 * 60 * 24 * 730, httponly=True,
                         samesite="Lax", secure=request.is_secure)
-    # Cache static assets in browser for faster repeat loads
-    if not request.path.startswith("/api") and resp.status_code == 200 and "Cache-Control" not in resp.headers:
+    # Ensure service worker updates cleanly; cache other static assets for faster repeat loads
+    if request.path == "/sw.js":
+        resp.headers["Cache-Control"] = "no-cache"
+        resp.headers["Service-Worker-Allowed"] = "/"
+    elif not request.path.startswith("/api") and resp.status_code == 200 and "Cache-Control" not in resp.headers:
         resp.headers["Cache-Control"] = "public, max-age=3600"
     # Lightweight gzip compression for JSON/HTML/JS/CSS responses
     if (

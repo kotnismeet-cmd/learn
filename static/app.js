@@ -1578,9 +1578,9 @@ function runSession(s) {
     } else if (ex.type === "tf") {
       body += `<button class="opt" data-i="true">True</button><button class="opt" data-i="false">False</button>`;
     } else if (ex.type === "fill") {
-      body += `<input class="fill" id="fillIn" autocomplete="off" placeholder="Type your answer">`;
+      body += `<input type="text" class="fill" id="fillIn" autocomplete="off" placeholder="Type your answer">`;
     } else if (ex.type === "num") {
-      body += `<div class="row"><input class="fill" id="numIn" inputmode="decimal" autocomplete="off" placeholder="Your answer" style="flex:1">${ex.unit ? `<b>${esc(ex.unit)}</b>` : ""}</div>`;
+      body += `<div class="row"><input type="text" class="fill" id="numIn" inputmode="decimal" autocomplete="off" placeholder="Your answer" style="flex:1">${ex.unit ? `<b>${esc(ex.unit)}</b>` : ""}</div>`;
     } else if (ex.type === "order") {
       body += `<div class="ans" id="ans"></div><div class="bank" id="bank"></div>`;
     } else if (ex.type === "match") {
@@ -1611,7 +1611,9 @@ function runSession(s) {
     } else if (ex.type === "fill" || ex.type === "num") {
       const inp = $(ex.type === "fill" ? "#fillIn" : "#numIn"); inp.focus();
       inp.oninput = () => setReady(inp.value.trim());
-      inp.onkeydown = e => e.key === "Enter" && !check.disabled && check.click();
+      inp.addEventListener("keydown", e => {
+        if (e.key === "Enter" && !check.disabled) { e.preventDefault(); check.click(); }
+      });
       getPayload = () => { inp.disabled = true; return inp.value.trim(); };
     } else if (ex.type === "order") {
       const placed = [], bank = [...(ex.items || [])];
@@ -1683,6 +1685,8 @@ function runSession(s) {
         locked = false;
         check.disabled = false;
         check.textContent = "Check";
+        const inp = $("#fillIn") || $("#numIn");
+        if (inp) { inp.disabled = false; inp.focus(); }
         alert(err.message);
         return;
       }

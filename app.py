@@ -224,11 +224,35 @@ def _close_thread_db():
     _db_local.conn = None
 
 
+def _is_pg_retryable(conn, exc):
+    if getattr(conn, "closed", False) or getattr(conn, "broken", False):
+        return True
+    retry_types = (
+        psycopg.OperationalError,
+        psycopg.InterfaceError,
+        psycopg.errors.IdleInTransactionSessionTimeout,
+        psycopg.errors.AdminShutdown,
+        psycopg.errors.CrashShutdown,
+        psycopg.errors.CannotConnectNow,
+    )
+    return isinstance(exc, retry_types)
+
+
 def get_db():
     conn = getattr(_db_local, "conn", None)
     if IS_PG:
-        if conn is None or getattr(conn, "closed", True):
-            kw = dict(row_factory=dict_row, prepare_threshold=None, connect_timeout=15)
+        if conn is None or getattr(conn, "closed", True) or getattr(conn, "broken", False):
+            _close_thread_db()
+            kw = dict(
+                row_factory=dict_row,
+                prepare_threshold=None,
+                connect_timeout=15,
+                autocommit=True,
+                keepalives=1,
+                keepalives_idle=30,
+                keepalives_interval=10,
+                keepalives_count=5,
+            )
             if "sslmode=" not in DATABASE_URL:
                 kw["sslmode"] = "require"
             conn = psycopg.connect(DATABASE_URL, **kw)
@@ -260,20 +284,23 @@ def q(sql, args=(), one=False, commit=False, returning_id=False):
             cur = conn.execute(stmt, args)
             if returning_id:
                 rid = cur.fetchone()["id"] if IS_PG else cur.lastrowid
-                conn.commit()
+                if not IS_PG:
+                    conn.commit()
                 return rid
             if commit:
-                conn.commit()
+                if not IS_PG:
+                    conn.commit()
                 return None if IS_PG else cur.lastrowid
             rows = cur.fetchall()
             return (rows[0] if rows else None) if one else rows
         except Exception as e:
             if IS_PG:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-                if attempt == 0 and isinstance(e, (psycopg.OperationalError, psycopg.InterfaceError)):
+                if not getattr(conn, "autocommit", False):
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                if attempt == 0 and _is_pg_retryable(conn, e):
                     _close_thread_db()
                     continue
             raise

@@ -33,7 +33,9 @@
   <div class="pills">
     <span id="streak" class="pill"><i></i>0 day streak</span>
     <span id="xp" class="pill"><i class="x"></i>0 XP</span>
+    <button id="liteBtn" class="pill sfx-pill" type="button" title="Toggle Lite FX mode for faster performance on older phones">⚡ Lite</button>
     <button id="sfxBtn" class="pill sfx-pill" type="button" title="Toggle futuristic UI sound effects">✦ SFX</button>
+    <button id="adminBtn" class="pill install-pill hidden" type="button" title="Admin dashboard">⚙ Admin</button>
     <button id="installBtn" class="pill install-pill hidden" type="button" title="Install LearnIt as an app">⬇ Install</button>
     <button id="authBtn" class="pill auth-pill" type="button">Sign in</button>
   </div>
@@ -71,6 +73,12 @@
         <input type="email" name="email" required autocomplete="email" placeholder="you@example.com">
         <label>Password</label>
         <input type="password" name="password" required minlength="6" autocomplete="current-password" placeholder="At least 6 characters">
+        <div id="ageGateWrap" class="hidden" style="margin-top:10px">
+          <label style="font-weight:600;text-transform:none;letter-spacing:0;font-family:var(--body);font-size:13px;color:var(--fg);display:flex;gap:8px;align-items:flex-start;margin-top:6px">
+            <input type="checkbox" name="age_confirmed" style="width:auto;margin-top:3px">
+            <span>I confirm I am 13 or older, or a parent/guardian creating this account. <span class="small">(Students under 13 can study anonymously without an account.)</span></span>
+          </label>
+        </div>
         <div id="authErr" class="small" style="color:var(--r);margin-top:8px;font-weight:700"></div>
         <div id="authOk" class="small" style="color:var(--g);margin-top:8px;font-weight:700"></div>
         <p style="margin-top:14px"><button class="btn" id="authSubmit" style="width:100%">Sign in</button></p>

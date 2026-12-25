@@ -83,6 +83,61 @@ function uploadWithProgress(path, formData, onProgress) {
   });
 }
 
+
+/* ------------------------------------------------------------------ IndexedDB offline cache & sync queue */
+const IDB_NAME = "learnit_offline_v1";
+function openIDB() {
+  return new Promise((resolve, reject) => {
+    if (!("indexedDB" in window)) return reject(new Error("No IndexedDB"));
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains("kv")) db.createObjectStore("kv");
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function cacheSet(key, val) {
+  try {
+    const db = await openIDB();
+    await new Promise((res, rej) => {
+      const tx = db.transaction("kv", "readwrite");
+      tx.objectStore("kv").put(val, key);
+      tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+    });
+  } catch {}
+}
+async function cacheGet(key) {
+  try {
+    const db = await openIDB();
+    return await new Promise((res, rej) => {
+      const tx = db.transaction("kv", "readonly");
+      const r = tx.objectStore("kv").get(key);
+      r.onsuccess = () => res(r.result ?? null);
+      r.onerror = () => rej(r.error);
+    });
+  } catch { return null; }
+}
+async function queueResult(cid, payload) {
+  const q = (await cacheGet("pending_results")) || [];
+  q.push({ cid, payload, at: Date.now() });
+  await cacheSet("pending_results", q);
+}
+async function flushQueuedResults() {
+  if (!navigator.onLine) return;
+  const q = (await cacheGet("pending_results")) || [];
+  if (!q.length) return;
+  const left = [];
+  for (const item of q) {
+    try { await post(`/courses/${item.cid}/result`, item.payload); }
+    catch { left.push(item); }
+  }
+  await cacheSet("pending_results", left);
+  if (left.length < q.length) refreshStats().catch(() => {});
+}
+window.addEventListener("online", () => flushQueuedResults());
+
 let course = null;        // currently opened course (full payload)
 let chatHistory = [];
 let currentUser = null;   // {email, name} when signed in, else null
@@ -107,6 +162,8 @@ async function refreshAuth() {
       btn.title = "Sign in to save progress to your account";
     }
   }
+  const ab = $("#adminBtn");
+  if (ab) ab.classList.toggle("hidden", !(currentUser && currentUser.is_admin));
 }
 
 function openAuthModal(mode = "login") {
@@ -137,6 +194,8 @@ function setAuthMode(mode) {
   const isReset = mode === "reset";
   $("#authTitle").textContent = mode === "register" ? "Create your account" : isForgot ? "Reset password" : isReset ? "Choose a new password" : "Sign in to LearnIt";
   $("#authNameWrap").classList.toggle("hidden", mode !== "register");
+  if ($("#ageGateWrap")) $("#ageGateWrap").classList.toggle("hidden", mode !== "register");
+  if (f.age_confirmed) f.age_confirmed.required = (mode === "register");
   f.email.parentElement && (f.email.previousElementSibling.classList.toggle("hidden", isReset), f.email.classList.toggle("hidden", isReset));
   f.email.required = !isReset;
   f.password.previousElementSibling.classList.toggle("hidden", isForgot);
@@ -181,7 +240,10 @@ $("#authForm").onsubmit = async e => {
     }
     const endpoint = authMode === "register" ? "/auth/register" : "/auth/login";
     const body = { email: f.email.value.trim(), password: f.password.value };
-    if (authMode === "register") body.name = f.name.value.trim();
+    if (authMode === "register") {
+      body.name = f.name.value.trim();
+      body.age_confirmed = !!(f.age_confirmed && f.age_confirmed.checked);
+    }
     const r = await post(endpoint, body);
     f.reset();
     $("#authModal").classList.add("hidden");
@@ -216,10 +278,14 @@ async function refreshStats() {
 
 /* ------------------------------------------------------------------ routing */
 window.addEventListener("hashchange", route);
+if ($("#adminBtn")) $("#adminBtn").onclick = () => { location.hash = "#/admin"; };
+
 async function route() {
   stopSpeech();
   await refreshAuth();
+  flushQueuedResults().catch(() => {});
   refreshStats().catch(() => {});
+  if (location.hash === "#/admin") return showAdmin();
   const rs = location.hash.match(/^#\/reset\/([A-Za-z0-9_-]+)/);
   if (rs) {
     resetToken = rs[1];
@@ -236,9 +302,16 @@ async function route() {
 /* ------------------------------------------------------------------ home */
 async function showHome() {
   course = null; chatHistory = []; $("#chatFab").classList.add("hidden"); $("#chatPanel").classList.add("hidden");
-  const courses = await api("/courses");
+  let courses = [], offline = false;
+  try {
+    courses = await api("/courses");
+    cacheSet("courses_list", courses);
+  } catch {
+    courses = (await cacheGet("courses_list")) || [];
+    offline = true;
+  }
   app.innerHTML = `
-    <section class="hero"><div class="eyebrow"><span class="live-dot"></span>Neural Learning OS // Online</div>
+    ${offline ? `<div class="offline-banner"><b>Offline mode</b><span>Showing cached courses saved on this device.</span></div>` : ""}<section class="hero"><div class="eyebrow"><span class="live-dot"></span>Neural Learning OS // ${offline ? "Offline Cache" : "Online"}</div>
     <h1>Learn it once. <span>Master it for good.</span></h1>
     <p>Give LearnIt a topic or your own notes. It builds short lessons, quizzes you on what you miss, and a tutor answers from your material.</p>
     <div class="feats"><span>Web research</span><span>Your PDFs &amp; notes</span><span>Adaptive quizzes</span><span>AI tutor</span></div></section>
@@ -268,6 +341,16 @@ async function showHome() {
                 <option value="adult">Adult / Self-learner</option>
               </optgroup>
             </select></div>
+          <div style="flex:1"><label>Curriculum / Board</label>
+            <select name="board">
+              <option value="general" selected>General / International</option>
+              <option value="cbse">CBSE (NCERT)</option>
+              <option value="icse">ICSE / ISC</option>
+              <option value="gcse">UK National / GCSE / A-Level</option>
+              <option value="common_core">US Common Core / NGSS</option>
+              <option value="ap">AP (College Board)</option>
+              <option value="ib">IB (PYP / MYP / DP)</option>
+            </select></div>
           <div style="flex:1"><label>Level</label>
             <select name="level"><option>beginner</option><option>intermediate</option><option>advanced</option></select></div>
         </div>
@@ -288,7 +371,7 @@ async function showHome() {
     <h2>Your courses</h2>
     ${courses.length ? courses.map(c => `
       <div class="card course" data-id="${c.id}">
-        <div style="flex:1"><b>${esc(c.title)}</b><div class="small">${c.year_label ? esc(c.year_label) + " · " : ""}${esc(c.level)} · ${c.done}/${c.total} lessons${c.due ? ` · <span class="badge">${c.due} to review</span>` : ""}</div>
+        <div style="flex:1"><b>${esc(c.title)}</b><div class="small">${c.year_label ? esc(c.year_label) + " · " : ""}${c.board && c.board !== "general" ? esc(c.board_label) + " · " : ""}${esc(c.level)} · ${c.done}/${c.total} lessons${c.due ? ` · <span class="badge">${c.due} to review</span>` : ""}</div>
           <div class="bar" style="margin-top:8px"><i style="width:${c.total ? 100 * c.done / c.total : 0}%"></i></div></div>
         <button class="btn ghost del" data-id="${c.id}">Delete</button>
       </div>`).join("") : '<p class="small">No courses yet. Create your first one above.</p>'}
@@ -423,7 +506,16 @@ async function showHome() {
 let tab = "path";
 const fmtDate = d => new Date(d + "T00:00:00").toLocaleDateString(undefined, { day: "numeric", month: "short" });
 async function showCourse(id) {
-  course = await api("/courses/" + id);
+  let offlineCourse = false;
+  try {
+    course = await api("/courses/" + id);
+    cacheSet("course_" + id, course);
+  } catch (err) {
+    const cached = await cacheGet("course_" + id);
+    if (!cached) { alert(err.message); location.hash = ""; return; }
+    course = cached;
+    offlineCourse = true;
+  }
   $("#chatFab").classList.remove("hidden");
   const o = course.outline;
   const total = o.units.reduce((n, u) => n + u.lessons.length, 0);
@@ -434,7 +526,8 @@ async function showCourse(id) {
       <button class="btn ghost" id="shareBtn" type="button" style="padding:7px 14px;font-size:13px">Share course</button>
     </div>
     <h1>${esc(o.title)}</h1>
-    <p class="small">${course.year_label ? esc(course.year_label) + " · " : ""}${esc(course.level || "")}${o.description ? " — " + esc(o.description) : ""}</p>
+    ${offlineCourse ? `<div class="offline-banner"><b>Offline mode</b><span>You can read cached teaching cards, flashcards, and cheat sheets offline.</span></div>` : ""}
+    <p class="small">${course.year_label ? esc(course.year_label) + " · " : ""}${course.board && course.board !== "general" ? esc(course.board_label) + " · " : ""}${esc(course.level || "")}${o.description ? " — " + esc(o.description) : ""}</p>
     <div class="row no-print"><div class="bar"><i style="width:${total ? 100 * done / total : 0}%"></i></div><span class="small">${done}/${total}</span></div>
     <div class="tabs no-print">
       <button class="tab" data-t="path">Learn</button>
@@ -487,7 +580,7 @@ function renderRevise() {
     try {
       const d = await post(`/courses/${course.id}/revise`, {});
       if (d.empty) return showCourse(course.id);
-      runSession({ title: "Revision", exercises: d.exercises, cards: [], kind: "revise" });
+      runSession({ title: "Revision", exercises: d.exercises, cards: [], sid: d.sid, kind: "revise" });
     } catch (err) { alert(err.message); renderRevise(); }
   };
 }
@@ -506,8 +599,8 @@ function renderQuizTab() {
     e.target.disabled = true; e.target.innerHTML = '<span class="spin"></span>Writing and checking your quiz…';
     try {
       const n = +$("#qN").value, exam = $("#qExam").checked;
-      const d = await post(`/courses/${course.id}/quiz`, { n, focus: $("#qFocus").value });
-      runSession({ title: exam ? "Exam" : "Mastery quiz", exercises: d.exercises, cards: [], kind: "quiz", exam, timer: exam ? Math.round(n * 75) : 0 });
+      const d = await post(`/courses/${course.id}/quiz`, { n, focus: $("#qFocus").value, exam });
+      runSession({ title: exam ? "Exam" : "Mastery quiz", exercises: d.exercises, cards: [], sid: d.sid, kind: "quiz", exam, timer: exam ? Math.round(n * 75) : 0 });
     } catch (err) { alert(err.message); renderQuizTab(); }
   };
 }
@@ -546,8 +639,11 @@ async function renderCardsTab() {
     tb.innerHTML = `<div class="card"><p class="small"><span class="spin"></span>Loading flashcards &amp; cheat sheet…</p></div>`;
     try {
       const existing = await api(`/courses/${course.id}/flashcards`);
-      if (existing && existing.ready) fcState.data = existing;
-    } catch {}
+      if (existing && existing.ready) { fcState.data = existing; cacheSet("fc_" + course.id, existing); }
+    } catch {
+      const cachedFc = await cacheGet("fc_" + course.id);
+      if (cachedFc && cachedFc.ready) fcState.data = cachedFc;
+    }
   }
   if (!fcState.data) {
     tb.innerHTML = `<div class="card"><h3>Flashcards &amp; Cheat Sheet</h3>
@@ -555,7 +651,7 @@ async function renderCardsTab() {
       <p><button class="btn" id="genFc">Generate flashcards &amp; cheat sheet</button></p></div>`;
     $("#genFc").onclick = async e => {
       e.target.disabled = true; e.target.innerHTML = '<span class="spin"></span>Creating flashcards &amp; cheat sheet…';
-      try { fcState.data = await post(`/courses/${course.id}/flashcards`, {}); renderCardsTab(); }
+      try { fcState.data = await post(`/courses/${course.id}/flashcards`, {}); cacheSet("fc_" + course.id, fcState.data); renderCardsTab(); }
       catch (err) { alert(err.message); renderCardsTab(); }
     };
     return;
@@ -663,11 +759,21 @@ function renderSources() {
 /* ------------------------------------------------------------------ lesson / quiz / revision player */
 async function startLesson(u, l) {
   app.insertAdjacentHTML("beforeend", `<div class="player" id="loading"><div class="pbody center" style="margin-top:30vh"><p><span class="spin"></span>Preparing and checking your lesson…</p></div></div>`);
+  const cacheKey = `lesson_${course.id}_${u}_${l}`;
   try {
     const d = await api(`/courses/${course.id}/lesson/${u}/${l}`);
+    cacheSet(cacheKey, { title: d.title, cards: d.cards || [] });
     $("#loading").remove();
     runSession({ ...d, kind: "lesson", unit: u, idx: l, prevBest: course.outline.units[u].lessons[l].best || 0 });
-  } catch (err) { $("#loading").remove(); alert(err.message); }
+  } catch (err) {
+    $("#loading").remove();
+    const cached = await cacheGet(cacheKey);
+    if (cached && cached.cards && cached.cards.length) {
+      runSession({ title: cached.title, cards: cached.cards, exercises: [], kind: "lesson", unit: u, idx: l, offlineStudy: true });
+    } else {
+      alert(err.message);
+    }
+  }
 }
 
 const srcLine = s => s ? `<div class="srcnote"><b>From your notes:</b> “${esc(s.quote)}” <span class="small">· ${esc(s.title)}</span></div>` : `<div class="srcnote ai">AI explanation, not tied to a specific source. Check important facts.</div>`;
@@ -681,8 +787,8 @@ function answerText(e) {
 }
 
 function runSession(s) {
-  const queue = [...(s.cards || []).map(c => ({ _card: c })), ...s.exercises.map(e => ({ ...e }))];
-  const totalEx = s.exercises.length;
+  const queue = [...(s.cards || []).map(c => ({ _card: c })), ...(s.exercises || []).map(e => ({ ...e }))];
+  const totalEx = (s.exercises || []).length;
   let pos = 0, correctFirst = 0, xp = 0, answered = 0, timeLeft = s.timer || 0, tick = null, ended = false;
   const results = [], missed = [], seen = new Set(), retried = new Set();
   const el = document.createElement("div");
@@ -691,7 +797,8 @@ function runSession(s) {
   const exit = () => { stopSpeech(); clearInterval(tick); el.remove(); showCourse(course.id); };
   const mmss = t => Math.floor(t / 60) + ":" + String(t % 60).padStart(2, "0");
   function frame(body, foot) {
-    el.innerHTML = `<div class="ptop"><button class="x" id="pq" aria-label="Quit">✕</button><div class="bar"><i style="width:${100 * answered / Math.max(1, totalEx)}%"></i></div>
+    const pct = totalEx ? (100 * answered / totalEx) : (100 * pos / Math.max(1, queue.length));
+    el.innerHTML = `<div class="ptop"><button class="x" id="pq" aria-label="Quit">✕</button><div class="bar"><i style="width:${pct}%"></i></div>
       <b class="timer" id="tm">${s.timer ? mmss(timeLeft) : ""}</b></div><div class="pbody">${body}</div><div class="pfoot" id="pf"><div class="in">${foot}</div></div>`;
     $("#pq").onclick = () => confirm("Quit? Progress in this session will be lost.") && exit();
   }
@@ -706,7 +813,8 @@ function runSession(s) {
 
   function showCard(c) {
     stopSpeech();
-    frame(`<div class="row" style="justify-content:space-between;align-items:flex-start"><h2>${esc(c.title)}</h2><button class="speak-btn" id="speakBtn" type="button">🔊 Listen</button></div>
+    frame(`${s.offlineStudy ? `<div class="offline-banner"><b>Offline study mode</b><span>Reading cached teaching cards. Reconnect to take graded exercises.</span></div>` : ""}
+      <div class="row" style="justify-content:space-between;align-items:flex-start"><h2>${esc(c.title)}</h2><button class="speak-btn" id="speakBtn" type="button">🔊 Listen</button></div>
       <div class="teach rich">${renderRich(c.body)}${c.example ? `<div class="ex rich">💡 ${renderRich(c.example)}</div>` : ""}${srcLine(c.source)}</div>`,
       `<span class="small">AI can make mistakes. Check key facts with your textbook.</span><button class="btn" id="cont">Continue</button>`);
     typesetMath(el);
@@ -716,10 +824,10 @@ function runSession(s) {
 
   function showExercise(ex) {
     stopSpeech();
-    let getAnswer, locked = false;
+    let getPayload, highlightResult, locked = false;
     let body = `<div class="row" style="justify-content:space-between;align-items:flex-start"><h2 class="rich">${renderRich(ex.q)}</h2><button class="speak-btn" id="speakBtn" type="button">🔊 Listen</button></div>`;
     if (ex.type === "mcq") {
-      body += shuffle(ex.options.map((t, i) => ({ t, i }))).map(o => `<button class="opt" data-i="${o.i}">${esc(o.t)}</button>`).join("");
+      body += (ex.options || []).map((t, i) => `<button class="opt" data-i="${i}">${esc(t)}</button>`).join("");
     } else if (ex.type === "tf") {
       body += `<button class="opt" data-i="true">True</button><button class="opt" data-i="false">False</button>`;
     } else if (ex.type === "fill") {
@@ -729,7 +837,7 @@ function runSession(s) {
     } else if (ex.type === "order") {
       body += `<div class="ans" id="ans"></div><div class="bank" id="bank"></div>`;
     } else if (ex.type === "match") {
-      body += `<div class="match"><div id="mL"></div><div id="mR"></div></div>`;
+      body += `<p class="small" style="margin:0 0 8px">Tap one item on the left, then its match on the right. Tap any paired item to unlink it.</p><div class="match"><div id="mL"></div><div id="mR"></div></div>`;
     }
     frame(body, `<span></span><button class="btn" id="check" disabled>Check</button>`);
     typesetMath(el);
@@ -744,75 +852,128 @@ function runSession(s) {
         el.querySelectorAll(".opt").forEach(x => x.classList.remove("sel")); b.classList.add("sel");
         value = b.dataset.i; setReady(true);
       });
-      getAnswer = () => {
-        const right = String(ex.answer);
-        el.querySelectorAll(".opt").forEach(b => { if (b.dataset.i === right) b.classList.add("ok"); else if (b.classList.contains("sel")) b.classList.add("bad"); });
-        return value === right;
+      getPayload = () => (ex.type === "mcq" ? +value : value);
+      highlightResult = res => {
+        if (res.correct_value === undefined || res.correct_value === null) return;
+        const right = String(res.correct_value);
+        el.querySelectorAll(".opt").forEach(b => {
+          if (b.dataset.i === right) b.classList.add("ok");
+          else if (b.classList.contains("sel")) b.classList.add("bad");
+        });
       };
     } else if (ex.type === "fill" || ex.type === "num") {
       const inp = $(ex.type === "fill" ? "#fillIn" : "#numIn"); inp.focus();
       inp.oninput = () => setReady(inp.value.trim());
       inp.onkeydown = e => e.key === "Enter" && !check.disabled && check.click();
-      getAnswer = () => {
-        inp.disabled = true;
-        if (ex.type === "fill") return [ex.answer, ...(ex.accept || [])].map(norm).includes(norm(inp.value));
-        const v = parseFloat(inp.value.replace(/,/g, "")), a = +ex.answer;
-        const tol = +ex.tolerance > 0 ? +ex.tolerance : Math.abs(a) * 0.01;
-        return Number.isFinite(v) && Math.abs(v - a) <= tol + 1e-9;
-      };
+      getPayload = () => { inp.disabled = true; return inp.value.trim(); };
     } else if (ex.type === "order") {
-      const placed = [], bank = shuffle(ex.items.map((t, i) => ({ t, i })));
+      const placed = [], bank = [...(ex.items || [])];
       const draw = () => {
-        $("#ans").innerHTML = placed.map((p, k) => `<button class="tok" data-k="${k}">${esc(p.t)}</button>`).join("");
-        $("#bank").innerHTML = bank.map((p, k) => `<button class="tok" data-k="${k}">${esc(p.t)}</button>`).join("");
+        $("#ans").innerHTML = placed.map((t, k) => `<button class="tok" data-k="${k}">${esc(t)}</button>`).join("");
+        $("#bank").innerHTML = bank.map((t, k) => `<button class="tok" data-k="${k}">${esc(t)}</button>`).join("");
         $("#ans").querySelectorAll(".tok").forEach(b => b.onclick = () => { if (!locked) { bank.push(placed.splice(+b.dataset.k, 1)[0]); draw(); } });
         $("#bank").querySelectorAll(".tok").forEach(b => b.onclick = () => { if (!locked) { placed.push(bank.splice(+b.dataset.k, 1)[0]); draw(); } });
         setReady(!bank.length);
       };
       draw();
-      getAnswer = () => placed.every((p, k) => p.i === k);
+      getPayload = () => [...placed];
     } else if (ex.type === "match") {
-      const L = shuffle(ex.pairs.map((p, i) => ({ t: p[0], i }))), R = shuffle(ex.pairs.map((p, i) => ({ t: p[1], i })));
-      let selL = null, left = ex.pairs.length, mistakes = 0;
-      $("#mL").innerHTML = L.map(p => `<button class="tok" style="width:100%;margin:5px 0" data-i="${p.i}">${esc(p.t)}</button>`).join("");
-      $("#mR").innerHTML = R.map(p => `<button class="tok" style="width:100%;margin:5px 0" data-i="${p.i}">${esc(p.t)}</button>`).join("");
-      $("#mL").querySelectorAll(".tok").forEach(b => b.onclick = () => { $("#mL").querySelectorAll(".tok").forEach(x => x.classList.remove("sel")); b.classList.add("sel"); selL = b; });
-      $("#mR").querySelectorAll(".tok").forEach(b => b.onclick = () => {
-        if (!selL) return;
-        if (selL.dataset.i === b.dataset.i) { selL.classList.add("gone"); b.classList.add("gone"); selL = null; if (--left === 0) setReady(true); }
-        else { mistakes++; b.classList.add("wrong"); setTimeout(() => b.classList.remove("wrong"), 500); }
-      });
-      getAnswer = () => mistakes === 0;
+      const lefts = ex.left || [], rights = ex.right || [];
+      const pairs = {};       // leftText -> rightText
+      const pairIds = {};     // leftText -> 1..N
+      let selL = null;
+      const drawMatch = () => {
+        const rightToNum = {};
+        Object.entries(pairs).forEach(([l, r]) => { rightToNum[r] = pairIds[l]; });
+        $("#mL").innerHTML = lefts.map((t, i) => {
+          const num = pairIds[t];
+          return `<button class="tok match-row ${selL === t ? "sel" : ""}" data-l="${i}"><span>${esc(t)}</span>${num ? `<span class="mchip">${num}</span>` : ""}</button>`;
+        }).join("");
+        $("#mR").innerHTML = rights.map((t, i) => {
+          const num = rightToNum[t];
+          return `<button class="tok match-row" data-r="${i}"><span>${esc(t)}</span>${num ? `<span class="mchip">${num}</span>` : ""}</button>`;
+        }).join("");
+        $("#mL").querySelectorAll(".tok").forEach(b => b.onclick = () => {
+          if (locked) return;
+          const lt = lefts[+b.dataset.l];
+          if (pairs[lt]) { delete pairs[lt]; delete pairIds[lt]; selL = lt; }
+          else selL = (selL === lt ? null : lt);
+          drawMatch();
+        });
+        $("#mR").querySelectorAll(".tok").forEach(b => b.onclick = () => {
+          if (locked) return;
+          const rt = rights[+b.dataset.r];
+          // If already paired and nothing selected, unlink it
+          const existingLeft = Object.keys(pairs).find(k => pairs[k] === rt);
+          if (!selL) {
+            if (existingLeft) { delete pairs[existingLeft]; delete pairIds[existingLeft]; drawMatch(); }
+            return;
+          }
+          if (existingLeft) { delete pairs[existingLeft]; delete pairIds[existingLeft]; }
+          pairs[selL] = rt;
+          const usedNums = new Set(Object.values(pairIds));
+          let n = 1; while (usedNums.has(n)) n++;
+          pairIds[selL] = n;
+          selL = null;
+          drawMatch();
+        });
+        setReady(Object.keys(pairs).length === lefts.length);
+      };
+      drawMatch();
+      getPayload = () => ({ ...pairs });
     }
 
-    check.onclick = () => {
-      if (ended) return;
+    check.onclick = async () => {
+      if (ended || locked) return;
       locked = true;
-      const ok = getAnswer();
+      check.disabled = true;
+      check.innerHTML = '<span class="spin"></span>Checking…';
+      const response = getPayload();
+      let res;
+      try {
+        res = await post(`/courses/${course.id}/check`, { sid: s.sid, qidx: ex.qidx, response });
+      } catch (err) {
+        locked = false;
+        check.disabled = false;
+        check.textContent = "Check";
+        alert(err.message);
+        return;
+      }
+
       const firstTry = !seen.has(ex);
       seen.add(ex);
+      const pf = $("#pf");
+
+      if (s.exam) {
+        if (firstTry) answered++;
+        const bar = el.querySelector(".ptop .bar > i"); if (bar) bar.style.width = (100 * answered / Math.max(1, totalEx)) + "%";
+        pf.className = "pfoot";
+        pf.innerHTML = `<div class="in"><div><b>Answer saved</b></div><button class="btn" id="cont">Next</button></div>`;
+        $("#cont").onclick = () => { stopSpeech(); pos++; next(); };
+        $("#cont").focus();
+        return;
+      }
+
+      const ok = !!res.ok;
+      if (highlightResult) highlightResult(res);
       if (firstTry) { results.push({ concept: ex.concept || "general", correct: ok }); answered++; }
       if (ok) { playSfx("ok"); if (firstTry) { correctFirst++; xp += 10; } else xp += 5; }
       else {
         playSfx("bad");
-        if (firstTry) missed.push(ex);
-        if (!s.exam && !retried.has(ex)) { retried.add(ex); queue.push(ex); }        // one more try later, no penalty
+        if (firstTry) missed.push({ ...ex, correct_text: res.correct_text, explain: res.explain, source: res.source });
+        if (!retried.has(ex)) { retried.add(ex); queue.push(ex); }
       }
       const bar = el.querySelector(".ptop .bar > i"); if (bar) bar.style.width = (100 * answered / Math.max(1, totalEx)) + "%";
-      const pf = $("#pf"); pf.className = "pfoot " + (ok ? "ok" : "bad");
-      if (s.exam) {
-        pf.innerHTML = `<div class="in"><div><b>Answer saved</b></div><button class="btn" id="cont">Next</button></div>`;
-      } else {
-        const reveal = !ok ? `<div class="small">Answer: ${esc(answerText(ex))}</div>` : "";
-        pf.innerHTML = `<div class="in"><div><b>${ok ? "Correct" : "Not quite. This one will come back."}</b>${reveal}
-          <div class="small rich" style="color:inherit">${renderRich(ex.explain || "")}</div>${srcLine(ex.source)}
-          <button class="linkbtn" id="rep">Report a problem with this question</button></div>
-          <button class="btn ${ok ? "" : "red"}" id="cont">Continue</button></div>`;
-        $("#rep").onclick = async e => {
-          try { await post(`/courses/${course.id}/report`, { question: ex.q, ref: ex.concept, reason: "wrong or unclear" }); e.target.textContent = "Reported. Thank you."; } catch (err) { e.target.textContent = err.message; }
-          e.target.disabled = true;
-        };
-      }
+      pf.className = "pfoot " + (ok ? "ok" : "bad");
+      const reveal = !ok ? `<div class="small">Answer: ${esc(res.correct_text || "")}</div>` : "";
+      pf.innerHTML = `<div class="in"><div><b>${ok ? "Correct" : "Not quite. This one will come back."}</b>${reveal}
+        <div class="small rich" style="color:inherit">${renderRich(res.explain || "")}</div>${srcLine(res.source)}
+        <button class="linkbtn" id="rep">Report a problem with this question</button></div>
+        <button class="btn ${ok ? "" : "red"}" id="cont">Continue</button></div>`;
+      $("#rep").onclick = async e => {
+        try { await post(`/courses/${course.id}/report`, { question: ex.q, ref: ex.concept, reason: "wrong or unclear" }); e.target.textContent = "Reported. Thank you."; } catch (err) { e.target.textContent = err.message; }
+        e.target.disabled = true;
+      };
       typesetMath(pf);
       $("#cont").onclick = () => { stopSpeech(); pos++; next(); };
       $("#cont").focus();
@@ -821,22 +982,93 @@ function runSession(s) {
 
   async function finish() {
     if (ended) return; ended = true; clearInterval(tick); playSfx("win");
-    const score = Math.round(100 * correctFirst / Math.max(1, totalEx));
-    xp += 10;
-    if (s.kind === "lesson" && s.prevBest > 0 && score > s.prevBest) xp += 20;             // reward improvement
-    try { await post(`/courses/${course.id}/result`, { kind: s.kind === "lesson" ? "lesson" : "quiz", unit: s.unit, idx: s.idx, results, xp, score }); } catch (e) { }
-    const weak = [...new Set(missed.map(m => m.concept || "general"))];
-    const review = s.exam && missed.length ? `<div class="reviewlist"><h3>What to review</h3>${missed.map(m => `<div class="card"><b>${esc(m.q)}</b><div class="small">Answer: ${esc(answerText(m))}</div><div class="small">${esc(m.explain || "")}</div>${srcLine(m.source)}</div>`).join("")}</div>` : "";
+    if (s.offlineStudy) {
+      el.innerHTML = `<div class="pbody center" style="margin-top:12vh">
+        <div class="big">📘</div><h1>Cards reviewed</h1>
+        <p class="small">Reconnect to the internet to complete the interactive exercises and earn XP.</p>
+        <p><button class="btn" id="done">Back to course</button></p></div>`;
+      $("#done").onclick = exit;
+      return;
+    }
+
+    let finalScore, finalXp, finalResults = results, finalMissed = missed;
+    if (s.exam && s.sid) {
+      try {
+        const er = await post(`/courses/${course.id}/exam-finish`, { sid: s.sid });
+        finalScore = er.score;
+        finalXp = er.xp;
+        finalResults = er.results;
+        finalMissed = er.missed;
+      } catch {
+        finalScore = 0; finalXp = 10;
+      }
+    } else {
+      finalScore = Math.round(100 * correctFirst / Math.max(1, totalEx));
+      finalXp = xp + 10 + (s.kind === "lesson" && s.prevBest > 0 && finalScore > s.prevBest ? 20 : 0);
+    }
+
+    const payload = { kind: s.kind === "lesson" ? "lesson" : "quiz", unit: s.unit, idx: s.idx, results: finalResults, xp: finalXp, score: finalScore };
+    try { await post(`/courses/${course.id}/result`, payload); }
+    catch { await queueResult(course.id, payload); }
+
+    const weak = [...new Set(finalMissed.map(m => m.concept || "general"))];
+    const review = s.exam && finalMissed.length ? `<div class="reviewlist"><h3>What to review</h3>${finalMissed.map(m => `<div class="card"><b>${esc(m.q)}</b><div class="small">Answer: ${esc(m.correct_text || "")}</div><div class="small rich">${renderRich(m.explain || "")}</div>${srcLine(m.source)}</div>`).join("")}</div>` : "";
     el.innerHTML = `<div class="pbody center" style="margin-top:8vh">
-      <div class="big">${score >= 80 ? "🏆" : score >= 50 ? "👍" : "💪"}</div>
+      <div class="big">${finalScore >= 80 ? "🏆" : finalScore >= 50 ? "👍" : "💪"}</div>
       <h1>${s.exam ? "Exam finished" : s.kind === "revise" ? "Revision done" : "Lesson complete"}</h1>
-      <p>You scored <b>${score}%</b> and earned <b>${xp} XP</b>.</p>
+      <p>You scored <b>${finalScore}%</b> and earned <b>${finalXp} XP</b>.</p>
       ${weak.length ? `<p class="small">To revisit: ${weak.map(esc).join(", ")}. These come back tomorrow in Revise.</p>` : `<p class="small">Nothing missed. Your next review is scheduled automatically.</p>`}
       <p><button class="btn" id="done">Continue</button></p>${review}</div>`;
+    typesetMath(el);
     $("#done").onclick = exit;
     refreshStats();
   }
   next();
+}
+
+/* ------------------------------------------------------------------ Admin Dashboard */
+async function showAdmin() {
+  course = null; chatHistory = []; $("#chatFab").classList.add("hidden"); $("#chatPanel").classList.add("hidden");
+  app.innerHTML = `<div class="card"><p class="small"><span class="spin"></span>Loading admin dashboard…</p></div>`;
+  try {
+    const d = await api("/admin/overview");
+    const c = d.counts || {};
+    const usageEntries = Object.entries(d.usage_today || {});
+    app.innerHTML = `
+      <a href="#/" class="small">← Back to LearnIt</a>
+      <h1 style="margin-top:8px">Admin Dashboard</h1>
+      <p class="small">DB: <b>${esc(c.db)}</b> · Model: <b>${esc(c.model)}</b> · Rate limits bypassed for your admin account</p>
+      <div class="stat-grid">
+        <div class="stat-tile"><b>${+c.accounts}</b><span class="small">Accounts</span></div>
+        <div class="stat-tile"><b>${+c.users}</b><span class="small">Total visitors</span></div>
+        <div class="stat-tile"><b>${+c.courses}</b><span class="small">Courses</span></div>
+        <div class="stat-tile"><b>${+c.lessons}</b><span class="small">Cached lessons</span></div>
+        <div class="stat-tile"><b>${+c.open_reports}</b><span class="small">Open reports</span></div>
+      </div>
+      <div class="card">
+        <h3>Today's API usage</h3>
+        ${usageEntries.length ? usageEntries.map(([k, v]) => `<div class="src"><span class="tag">${esc(k)}</span><span><b>${+v}</b> calls today</span></div>`).join("") : '<p class="small">No usage logged today yet.</p>'}
+      </div>
+      <div class="card">
+        <h3>Flagged question reports (${d.reports.length})</h3>
+        ${d.reports.length ? d.reports.map(r => `
+          <div class="src" style="flex-direction:column;align-items:stretch;gap:6px">
+            <div class="row" style="justify-content:space-between">
+              <div><span class="tag">Course #${+r.course_id}</span> <span class="small">${esc(r.ref || "general")} · ${esc((r.created || "").slice(0, 16).replace("T", " "))}</span></div>
+              <button class="btn ghost resRep" data-rid="${r.id}" style="padding:6px 12px;font-size:12px">Mark resolved</button>
+            </div>
+            <div><b>${esc(r.question)}</b></div>
+            <div class="small">${esc(r.reason)}</div>
+          </div>`).join("") : '<p class="small">No open reports. Nice!</p>'}
+      </div>`;
+    app.querySelectorAll(".resRep").forEach(b => b.onclick = async e => {
+      e.target.disabled = true; e.target.textContent = "Resolving…";
+      try { await post(`/admin/reports/${b.dataset.rid}/resolve`, {}); showAdmin(); }
+      catch (err) { alert(err.message); e.target.disabled = false; e.target.textContent = "Mark resolved"; }
+    });
+  } catch (err) {
+    app.innerHTML = `<div class="card"><h3>Admin access required</h3><p class="small">${esc(err.message)}</p><p><a href="#/" class="btn">Go home</a></p></div>`;
+  }
 }
 
 /* ------------------------------------------------------------------ chat */
@@ -948,6 +1180,26 @@ document.addEventListener("click", e => {
 
 // ------------------------------------------------------------------ Holographic Cursor Spotlight, 3D Tilt & Magnetic Pull
 const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+const lowEndDevice = (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4) || (navigator.deviceMemory && navigator.deviceMemory <= 4);
+let liteMode = localStorage.getItem("learnit_lite") === "on" || (localStorage.getItem("learnit_lite") === null && Boolean(lowEndDevice));
+
+function applyLiteMode() {
+  document.body.classList.toggle("lite-fx", liteMode);
+  const b = $("#liteBtn");
+  if (b) {
+    b.classList.toggle("on", liteMode);
+    b.textContent = liteMode ? "⚡ Lite ON" : "⚡ Lite";
+  }
+}
+applyLiteMode();
+if ($("#liteBtn")) {
+  $("#liteBtn").onclick = () => {
+    liteMode = !liteMode;
+    localStorage.setItem("learnit_lite", liteMode ? "on" : "off");
+    applyLiteMode();
+    if (!liteMode) location.reload();
+  };
+}
 const canHover = window.matchMedia?.("(hover: hover) and (pointer: fine)")?.matches;
 
 if (!reduceMotion && canHover) {
@@ -955,6 +1207,7 @@ if (!reduceMotion && canHover) {
   let magEl = null;
 
   document.addEventListener("pointermove", e => {
+    if (liteMode) return;
     const spot = e.target.closest?.(".card, .sync-banner, .cs-sec, .fc-card, .unit");
     if (spot) {
       const r = spot.getBoundingClientRect();
@@ -999,7 +1252,7 @@ if (!reduceMotion && canHover) {
 
 // ------------------------------------------------------------------ Live Interactive Neural Mesh Canvas Background
 (function initNeuralCanvas() {
-  if (reduceMotion) return;
+  if (reduceMotion || liteMode) return;
   const canvas = $("#fxCanvas");
   if (!canvas) return;
   const ctx = canvas.getContext("2d");

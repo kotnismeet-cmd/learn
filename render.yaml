@@ -13,12 +13,22 @@ services:
         sync: false
       - key: ADMIN_EMAIL
         sync: false
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_PRICE_ID
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      - key: PRO_PRICE_LABEL
+        value: "$7 / month"
       - key: RESEND_API_KEY
         sync: false
       - key: MAIL_FROM
         sync: false
       - key: GEMINI_MODEL
         value: gemini-3.5-flash-lite
+      - key: PRO_GEMINI_MODEL
+        value: gemini-3.8-flash
       - key: GEMINI_FALLBACK_MODELS
         value: gemini-3.8-flash,gemini-4-hydrogen
       - key: MAX_CONCURRENT_AI
@@ -28,4 +38,4 @@ services:
       - key: MAX_SINGLE_PDF_MB
         value: "10"
       - key: MAX_FILES_PER_UPLOAD
-        value: "10"
+        value: "15"

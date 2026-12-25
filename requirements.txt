@@ -10,3 +10,5 @@ python-pptx>=0.6.23
 python-dotenv>=1.0
 gunicorn>=22.0
 psycopg[binary]>=3.2
+stripe>=11.0
+edge-tts>=6.1.12

@@ -8,6 +8,7 @@ Storage:
   - Set DATABASE_URL (e.g. Supabase PostgreSQL URI) for persistent cloud storage + native tsvector search.
   - Otherwise falls back to local SQLite (learnit.db) with WAL + FTS5 search.
 """
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import datetime
 import gzip
@@ -32,7 +33,7 @@ from google.genai import types
 import requests
 from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
-from flask import Flask, g, jsonify, request, send_from_directory
+from flask import Flask, Response, g, jsonify, request, send_from_directory
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -43,11 +44,16 @@ except ImportError:
     pass
 
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+PRO_MODEL = os.getenv("PRO_GEMINI_MODEL", "gemini-3.8-flash")
 FALLBACK_MODELS = [
     m.strip()
     for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-3.8-flash,gemini-4-hydrogen").split(",")
     if m.strip()
 ]
+STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "").strip()
+STRIPE_PRICE_ID = os.getenv("STRIPE_PRICE_ID", "").strip()
+STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
+PRO_PRICE_LABEL = os.getenv("PRO_PRICE_LABEL", "$7 / month")
 DB_PATH = os.getenv("DB_PATH", "learnit.db")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 if DATABASE_URL.startswith("postgres://"):
@@ -60,8 +66,10 @@ if IS_PG:
 
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", 25))
 MAX_SINGLE_PDF_MB = int(os.getenv("MAX_SINGLE_PDF_MB", 10))
-MAX_FILES_PER_UPLOAD = int(os.getenv("MAX_FILES_PER_UPLOAD", 10))
-MAX_OCR_PAGES = int(os.getenv("MAX_OCR_PAGES", 12))
+MAX_FILES_FREE = int(os.getenv("MAX_FILES_FREE", 5))
+MAX_FILES_PER_UPLOAD = int(os.getenv("MAX_FILES_PER_UPLOAD", 15))
+MAX_OCR_PAGES_FREE = int(os.getenv("MAX_OCR_PAGES_FREE", 4))
+MAX_OCR_PAGES_PRO = int(os.getenv("MAX_OCR_PAGES_PRO", 25))
 MAX_CHARS_PER_FILE = int(os.getenv("MAX_CHARS_PER_FILE", 250_000))  # ~120 pages of text
 ADMIN_EMAILS = {e.strip().lower() for e in os.getenv("ADMIN_EMAIL", "").split(",") if e.strip()}
 PREFETCH_LESSONS = os.getenv("PREFETCH_LESSONS", "true").lower() == "true"
@@ -107,6 +115,8 @@ CREATE TABLE IF NOT EXISTS concepts(
   stage INT DEFAULT 0, due TEXT, PRIMARY KEY(course_id, name));
 CREATE TABLE IF NOT EXISTS flashcards(
   course_id INT PRIMARY KEY, content TEXT, updated TEXT);
+CREATE TABLE IF NOT EXISTS videos(
+  course_id INT PRIMARY KEY, content TEXT, updated TEXT);
 CREATE TABLE IF NOT EXISTS reports(
   id INTEGER PRIMARY KEY, course_id INT, uid TEXT, question TEXT, ref TEXT, reason TEXT, created TEXT, resolved INT DEFAULT 0);
 CREATE TABLE IF NOT EXISTS exercise_sessions(
@@ -123,7 +133,12 @@ CREATE TABLE IF NOT EXISTS research_cache(
   PRIMARY KEY(topic_key, year, level));
 CREATE TABLE IF NOT EXISTS accounts(
   id INTEGER PRIMARY KEY, uid TEXT UNIQUE NOT NULL, email TEXT UNIQUE NOT NULL,
-  name TEXT DEFAULT '', pw_hash TEXT NOT NULL, created TEXT);
+  name TEXT DEFAULT '', pw_hash TEXT NOT NULL, created TEXT,
+  plan TEXT DEFAULT 'free', plan_until TEXT, stripe_customer_id TEXT, stripe_sub_id TEXT);
+CREATE TABLE IF NOT EXISTS promo_codes(
+  code TEXT PRIMARY KEY, days INT DEFAULT 30, max_uses INT DEFAULT 1, uses INT DEFAULT 0, created TEXT);
+CREATE TABLE IF NOT EXISTS stripe_events(
+  id TEXT PRIMARY KEY, created TEXT);
 CREATE TABLE IF NOT EXISTS sessions(
   token TEXT PRIMARY KEY, uid TEXT NOT NULL, created TEXT, expires TEXT);
 CREATE TABLE IF NOT EXISTS reset_tokens(
@@ -154,6 +169,8 @@ CREATE TABLE IF NOT EXISTS concepts(
   stage INT DEFAULT 0, due TEXT, PRIMARY KEY(course_id, name));
 CREATE TABLE IF NOT EXISTS flashcards(
   course_id INT PRIMARY KEY, content TEXT, updated TEXT);
+CREATE TABLE IF NOT EXISTS videos(
+  course_id INT PRIMARY KEY, content TEXT, updated TEXT);
 CREATE TABLE IF NOT EXISTS reports(
   id SERIAL PRIMARY KEY, course_id INT, uid TEXT, question TEXT, ref TEXT, reason TEXT, created TEXT, resolved INT DEFAULT 0);
 CREATE TABLE IF NOT EXISTS exercise_sessions(
@@ -170,7 +187,12 @@ CREATE TABLE IF NOT EXISTS research_cache(
   PRIMARY KEY(topic_key, year, level));
 CREATE TABLE IF NOT EXISTS accounts(
   id SERIAL PRIMARY KEY, uid TEXT UNIQUE NOT NULL, email TEXT UNIQUE NOT NULL,
-  name TEXT DEFAULT '', pw_hash TEXT NOT NULL, created TEXT);
+  name TEXT DEFAULT '', pw_hash TEXT NOT NULL, created TEXT,
+  plan TEXT DEFAULT 'free', plan_until TEXT, stripe_customer_id TEXT, stripe_sub_id TEXT);
+CREATE TABLE IF NOT EXISTS promo_codes(
+  code TEXT PRIMARY KEY, days INT DEFAULT 30, max_uses INT DEFAULT 1, uses INT DEFAULT 0, created TEXT);
+CREATE TABLE IF NOT EXISTS stripe_events(
+  id TEXT PRIMARY KEY, created TEXT);
 CREATE TABLE IF NOT EXISTS sessions(
   token TEXT PRIMARY KEY, uid TEXT NOT NULL, created TEXT, expires TEXT);
 CREATE TABLE IF NOT EXISTS reset_tokens(
@@ -271,6 +293,10 @@ def init_db():
         conn.execute("ALTER TABLE concepts ADD COLUMN IF NOT EXISTS due TEXT")
         conn.execute("ALTER TABLE courses ADD COLUMN IF NOT EXISTS board TEXT DEFAULT 'general'")
         conn.execute("ALTER TABLE reports ADD COLUMN IF NOT EXISTS resolved INT DEFAULT 0")
+        conn.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS plan TEXT DEFAULT 'free'")
+        conn.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS plan_until TEXT")
+        conn.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS stripe_customer_id TEXT")
+        conn.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS stripe_sub_id TEXT")
         conn.commit()
         return
 
@@ -283,6 +309,10 @@ def init_db():
         ("concepts", "due TEXT"),
         ("courses", "board TEXT DEFAULT 'general'"),
         ("reports", "resolved INT DEFAULT 0"),
+        ("accounts", "plan TEXT DEFAULT 'free'"),
+        ("accounts", "plan_until TEXT"),
+        ("accounts", "stripe_customer_id TEXT"),
+        ("accounts", "stripe_sub_id TEXT"),
     ):
         try:
             conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col}")
@@ -303,8 +333,72 @@ LIMITS = {"course": int(os.getenv("LIMIT_COURSES_PER_DAY", 3)),
           "lesson": int(os.getenv("LIMIT_LESSONS_PER_DAY", 40)),
           "quiz": int(os.getenv("LIMIT_QUIZZES_PER_DAY", 15)),
           "chat": int(os.getenv("LIMIT_CHAT_PER_DAY", 60)),
-          "source": int(os.getenv("LIMIT_SOURCES_PER_DAY", 10)), "auth": int(os.getenv("LIMIT_AUTH_PER_DAY", 40))}
-MAX_COURSES = int(os.getenv("MAX_COURSES_PER_USER", 10))
+          "source": int(os.getenv("LIMIT_SOURCES_PER_DAY", 10)),
+          "video": int(os.getenv("LIMIT_VIDEOS_PER_DAY", 5)),
+          "auth": int(os.getenv("LIMIT_AUTH_PER_DAY", 40))}
+PRO_LIMITS = {"course": int(os.getenv("PRO_LIMIT_COURSES_PER_DAY", 20)),
+              "lesson": int(os.getenv("PRO_LIMIT_LESSONS_PER_DAY", 200)),
+              "quiz": int(os.getenv("PRO_LIMIT_QUIZZES_PER_DAY", 100)),
+              "chat": int(os.getenv("PRO_LIMIT_CHAT_PER_DAY", 400)),
+              "source": int(os.getenv("PRO_LIMIT_SOURCES_PER_DAY", 50)),
+              "video": int(os.getenv("PRO_LIMIT_VIDEOS_PER_DAY", 30)),
+              "auth": int(os.getenv("LIMIT_AUTH_PER_DAY", 40))}
+MAX_COURSES_FREE = int(os.getenv("MAX_COURSES_FREE", os.getenv("MAX_COURSES_PER_USER", 5)))
+MAX_COURSES_PRO = int(os.getenv("MAX_COURSES_PRO", 50))
+
+PLANS = {
+    "free": {
+        "name": "Free",
+        "price": "$0",
+        "max_courses": MAX_COURSES_FREE,
+        "max_files": MAX_FILES_FREE,
+        "max_ocr_pages": MAX_OCR_PAGES_FREE,
+        "limits": LIMITS,
+        "model": MODEL,
+        "exam_mode": False,
+        "cheat_sheet": False,
+    },
+    "pro": {
+        "name": "LearnIt Pro",
+        "price": PRO_PRICE_LABEL,
+        "max_courses": MAX_COURSES_PRO,
+        "max_files": MAX_FILES_PER_UPLOAD,
+        "max_ocr_pages": MAX_OCR_PAGES_PRO,
+        "limits": PRO_LIMITS,
+        "model": PRO_MODEL,
+        "exam_mode": True,
+        "cheat_sheet": True,
+    },
+}
+
+
+def _account_plan_active(row):
+    if not row:
+        return "free", None
+    email = (row["email"] or "").lower()
+    if email in ADMIN_EMAILS:
+        return "pro", "lifetime"
+    plan = (row["plan"] if "plan" in row.keys() else None) or "free"
+    until = row["plan_until"] if "plan_until" in row.keys() else None
+    if plan == "pro":
+        if not until or until == "lifetime":
+            return "pro", "lifetime"
+        if until >= datetime.date.today().isoformat():
+            return "pro", until
+    return "free", None
+
+
+def is_pro():
+    acct = getattr(g, "account", None)
+    return bool(acct and (acct.get("is_admin") or acct.get("plan") == "pro"))
+
+
+def current_plan_cfg():
+    return PLANS["pro"] if is_pro() else PLANS["free"]
+
+
+def upgrade_required(msg, feature="pro"):
+    return jsonify(error=msg, upgrade_required=True, feature=feature), 402
 _last_usage_prune = ""
 
 
@@ -374,14 +468,22 @@ def identify():
     token = request.cookies.get("lsid", "")
     if re.fullmatch(r"[0-9a-f]{64}", token):
         row = q(
-            "SELECT a.uid, a.email, a.name, s.expires "
+            "SELECT a.uid, a.email, a.name, a.plan, a.plan_until, a.stripe_customer_id, s.expires "
             "FROM sessions s JOIN accounts a ON a.uid = s.uid WHERE s.token=?",
             (token,),
             one=True,
         )
         if row and row["expires"] > datetime.datetime.utcnow().isoformat():
             g.uid = row["uid"]
-            g.account = dict(email=row["email"], name=row["name"] or row["email"].split("@")[0], is_admin=(row["email"].lower() in ADMIN_EMAILS))
+            plan, until = _account_plan_active(row)
+            g.account = dict(
+                email=row["email"],
+                name=row["name"] or row["email"].split("@")[0],
+                is_admin=(row["email"].lower() in ADMIN_EMAILS),
+                plan=plan,
+                plan_until=until,
+                has_stripe=bool(row["stripe_customer_id"]),
+            )
         else:
             q("DELETE FROM sessions WHERE token=?", (token,), commit=True)
 
@@ -445,9 +547,10 @@ def over_limit(kind):
         q("DELETE FROM usage WHERE day < ?", ((datetime.date.today() - datetime.timedelta(days=7)).isoformat(),), commit=True)
         _last_usage_prune = day
     keys = [(g.uid, 1), ("ip:" + (request.remote_addr or "?"), 3)]
+    cap = current_plan_cfg()["limits"].get(kind, LIMITS.get(kind, 20))
     for k, mult in keys:
         row = q("SELECT n FROM usage WHERE k=? AND day=? AND kind=?", (k, day, kind), one=True)
-        if row and row["n"] >= LIMITS[kind] * mult:
+        if row and row["n"] >= cap * mult:
             return True
     conn = get_db()
     stmt = _sql("INSERT INTO usage(k,day,kind,n) VALUES (?,?,?,1) ON CONFLICT(k,day,kind) DO UPDATE SET n=usage.n+1")
@@ -458,6 +561,12 @@ def over_limit(kind):
 
 
 def too_many():
+    if not is_pro():
+        return jsonify(
+            error="You've reached today's Free limit for this feature. Upgrade to LearnIt Pro for 6× higher daily limits!",
+            upgrade_required=True,
+            feature="limits",
+        ), 429
     return jsonify(error="You've reached today's limit for this. Please come back tomorrow."), 429
 
 
@@ -591,7 +700,11 @@ def ask(system, user=None, messages=None, max_tokens=3000, web=False, json_mode=
         cfg["response_mime_type"] = "application/json"
     config = types.GenerateContentConfig(**cfg)
 
-    models_to_try = [MODEL] + [m for m in FALLBACK_MODELS if m != MODEL]
+    primary = PRO_MODEL if (getattr(g, "account", None) and is_pro()) else MODEL
+    models_to_try = []
+    for m in [primary, MODEL] + FALLBACK_MODELS:
+        if m and m not in models_to_try:
+            models_to_try.append(m)
     last_err = None
 
     for model_name in models_to_try:
@@ -726,7 +839,11 @@ def _extract_with_vision(data, mime_type, label):
         types.Part.from_text(text=prompt),
     ]
     config = types.GenerateContentConfig(max_output_tokens=4000)
-    models_to_try = [MODEL] + [m for m in FALLBACK_MODELS if m != MODEL]
+    primary = PRO_MODEL if (getattr(g, "account", None) and is_pro()) else MODEL
+    models_to_try = []
+    for m in [primary, MODEL] + FALLBACK_MODELS:
+        if m and m not in models_to_try:
+            models_to_try.append(m)
     for model_name in models_to_try:
         for attempt in range(2):
             try:
@@ -741,7 +858,7 @@ def _extract_with_vision(data, mime_type, label):
     return ""
 
 
-def extract_file(name, stream):
+def extract_file(name, stream, max_ocr_pages=MAX_OCR_PAGES_FREE):
     if isinstance(stream, (bytes, bytearray)):
         raw = bytes(stream)
         stream = io.BytesIO(raw)
@@ -775,7 +892,7 @@ def extract_file(name, stream):
                 import pypdfium2 as pdfium
                 pdf_doc = pdfium.PdfDocument(pdf_bytes)
                 try:
-                    for pi in low_text_pages[:MAX_OCR_PAGES]:
+                    for pi in low_text_pages[:max_ocr_pages]:
                         if total >= MAX_CHARS_PER_FILE or pi >= len(pdf_doc):
                             break
                         pg = pdf_doc[pi]
@@ -1400,9 +1517,9 @@ def _next_lesson_coords(outline, unit, idx):
 
 def _purge_course(cid):
     tables = (
-        ("sources", "chunks", "lessons", "concepts", "flashcards", "reports", "exercise_sessions")
+        ("sources", "chunks", "lessons", "concepts", "flashcards", "videos", "reports", "exercise_sessions")
         if IS_PG
-        else ("sources", "chunks", "chunks_fts", "lessons", "concepts", "flashcards", "reports", "exercise_sessions")
+        else ("sources", "chunks", "chunks_fts", "lessons", "concepts", "flashcards", "videos", "reports", "exercise_sessions")
     )
     for t in tables:
         q(f"DELETE FROM {t} WHERE course_id=?", (cid,), commit=True)
@@ -1432,7 +1549,15 @@ def stats():
 
 @app.route("/api/auth/me")
 def auth_me():
-    return jsonify(signed_in=bool(g.account), user=g.account)
+    cfg = current_plan_cfg()
+    return jsonify(
+        signed_in=bool(g.account),
+        user=g.account,
+        plan="pro" if is_pro() else "free",
+        limits=cfg,
+        plans=PLANS,
+        stripe_enabled=bool(STRIPE_SECRET_KEY and STRIPE_PRICE_ID),
+    )
 
 
 @app.route("/api/auth/register", methods=["POST"])
@@ -1470,7 +1595,7 @@ def auth_register():
         commit=True,
     )
     token = _create_session(uid)
-    resp = jsonify(ok=True, user=dict(email=email, name=display, is_admin=(email.lower() in ADMIN_EMAILS)))
+    resp = jsonify(ok=True, user=dict(email=email, name=display, is_admin=(email.lower() in ADMIN_EMAILS), plan="pro" if email.lower() in ADMIN_EMAILS else "free", plan_until="lifetime" if email.lower() in ADMIN_EMAILS else None))
     _set_session_cookie(resp, token)
     return resp
 
@@ -1491,7 +1616,8 @@ def auth_login():
     merged = _merge_guest_into_account(g.guest_uid, acct["uid"])
     token = _create_session(acct["uid"])
     display = acct["name"] or acct["email"].split("@")[0]
-    resp = jsonify(ok=True, user=dict(email=acct["email"], name=display, is_admin=(acct["email"].lower() in ADMIN_EMAILS)), merged=merged)
+    p_name, p_until = _account_plan_active(acct)
+    resp = jsonify(ok=True, user=dict(email=acct["email"], name=display, is_admin=(acct["email"].lower() in ADMIN_EMAILS), plan=p_name, plan_until=p_until, has_stripe=bool(acct["stripe_customer_id"])), merged=merged)
     _set_session_cookie(resp, token)
     return resp
 
@@ -1649,12 +1775,18 @@ def create_course():
         return jsonify(error="Give a topic or upload study material."), 400
     if not topic:
         topic = files[0].filename.rsplit(".", 1)[0]
-    if q("SELECT COUNT(*) AS n FROM courses WHERE owner=?", (g.uid,), one=True)["n"] >= MAX_COURSES:
-        return jsonify(error=f"You can keep up to {MAX_COURSES} courses. Delete one to make room."), 400
+    cfg = current_plan_cfg()
+    max_courses = cfg["max_courses"]
+    if q("SELECT COUNT(*) AS n FROM courses WHERE owner=?", (g.uid,), one=True)["n"] >= max_courses:
+        if not is_pro():
+            return upgrade_required(f"Free accounts can keep up to {max_courses} courses. Upgrade to LearnIt Pro for up to {MAX_COURSES_PRO} courses!", "max_courses")
+        return jsonify(error=f"You can keep up to {max_courses} courses. Delete one to make room."), 400
     if over_limit("course"):
         return too_many()
 
-    urls, files = urls[:10], files[:MAX_FILES_PER_UPLOAD]
+    max_files = cfg["max_files"]
+    max_ocr = cfg["max_ocr_pages"]
+    urls, files = urls[:10], files[:max_files]
     level = level if level in LEVELS else "beginner"
     year = year if year in YEARS else "adult"
     board = board if board in BOARDS else "general"
@@ -1681,7 +1813,7 @@ def create_course():
         max_workers = min(8, max(2, len(files) + len(urls) + (2 if use_web else 0)))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             for f in files:
-                file_tasks.append((f.filename, pool.submit(extract_file, f.filename, f.stream)))
+                file_tasks.append((f.filename, pool.submit(extract_file, f.filename, f.stream, max_ocr)))
             for u in urls:
                 url_tasks.append((u, pool.submit(fetch_url, u)))
             if use_web and not cached_web_items:
@@ -1788,7 +1920,9 @@ def more_sources(cid):
     c = q("SELECT * FROM courses WHERE id=?", (cid,), one=True)
     if over_limit("source"):
         return too_many()
-    files = request.files.getlist("files")[:MAX_FILES_PER_UPLOAD]
+    cfg = current_plan_cfg()
+    max_ocr = cfg["max_ocr_pages"]
+    files = request.files.getlist("files")[:cfg["max_files"]]
     urls = [u.strip() for u in request.form.get("urls", "").splitlines() if u.strip()][:10]
     extra = request.form.get("research", "").strip()
     rebuild = request.form.get("rebuild", "false") == "true"
@@ -1797,7 +1931,7 @@ def more_sources(cid):
     file_tasks, url_tasks, web_fut = [], [], None
     with ThreadPoolExecutor(max_workers=min(8, max(2, len(files) + len(urls) + (1 if extra else 0)))) as pool:
         for f in files:
-            file_tasks.append((f.filename, pool.submit(extract_file, f.filename, f.stream)))
+            file_tasks.append((f.filename, pool.submit(extract_file, f.filename, f.stream, max_ocr)))
         for u in urls:
             url_tasks.append((u, pool.submit(fetch_url, u)))
         if extra:
@@ -1824,6 +1958,7 @@ def more_sources(cid):
                 outline = build_outline(cid, c["topic"], c["level"], c["goal"], c["year"] or "adult", (c["board"] if "board" in c.keys() else "general") or "general")
                 q("DELETE FROM lessons WHERE course_id=?", (cid,), commit=True)
                 q("DELETE FROM flashcards WHERE course_id=?", (cid,), commit=True)
+                q("DELETE FROM videos WHERE course_id=?", (cid,), commit=True)
                 q("UPDATE courses SET outline=? WHERE id=?", (json.dumps(outline), cid), commit=True)
                 _prefetch_lesson_bg(cid, 0, 0)
                 rebuilt = True
@@ -1933,6 +2068,9 @@ def result(cid):
 @app.route("/api/courses/<int:cid>/quiz", methods=["POST"])
 def quiz(cid):
     """Adaptive mastery quiz: targets weak concepts first, fresh questions every time."""
+    exam_mode = bool((request.json or {}).get("exam"))
+    if exam_mode and not current_plan_cfg()["exam_mode"]:
+        return upgrade_required("Timed Exam Mode is a LearnIt Pro feature. Upgrade to practice under real exam conditions!", "exam_mode")
     if over_limit("quiz"):
         return too_many()
     n = max(3, min(20, int(request.json.get("n", 10))))
@@ -1946,7 +2084,6 @@ def quiz(cid):
     query = focus or " ".join(weak) or " ".join(lesson_titles[:6])
     chunks = retrieve(cid, f"{c['topic']} {query}", k=7)
     try:
-        exam_mode = bool((request.json or {}).get("exam"))
         board_label, board_guide = board_info(c["board"] if "board" in c.keys() else "general")
         data = ask_json(
             "You are an exam writer creating a mastery quiz. Base every question on the material provided, "
@@ -2099,6 +2236,152 @@ def course_flashcards(cid):
         return jsonify(error=str(e)), 500
 
 
+
+
+TTS_VOICES = {
+    "en-US-AriaNeural": "Aria (US Female)",
+    "en-US-GuyNeural": "Guy (US Male)",
+    "en-IN-NeerjaNeural": "Neerja (India Female)",
+    "en-IN-PrabhatNeural": "Prabhat (India Male)",
+    "en-GB-SoniaNeural": "Sonia (UK Female)",
+}
+
+
+def _normalize_video(raw, course_title, year_label):
+    scenes_out = []
+    for idx, sc in enumerate((raw or {}).get("scenes") or []):
+        if not isinstance(sc, dict):
+            continue
+        layout = str(sc.get("layout") or "intro").strip().lower()
+        if layout not in ("intro", "diagram", "formula", "compare"):
+            layout = "intro"
+        heading = str(sc.get("heading") or f"Part {idx + 1}").strip()[:90]
+        narration = str(sc.get("narration") or sc.get("caption") or heading).strip()[:500]
+        caption = str(sc.get("caption") or narration).strip()[:160]
+        dur = sc.get("duration")
+        try:
+            dur = max(4.0, min(14.0, float(dur)))
+        except Exception:
+            dur = max(4.5, min(12.0, len(narration.split()) / 2.4))
+        item = {
+            "layout": layout,
+            "heading": heading,
+            "subtitle": str(sc.get("subtitle") or "").strip()[:120],
+            "narration": narration,
+            "caption": caption,
+            "duration": round(dur, 1),
+        }
+        if layout == "intro":
+            item["bullets"] = [str(b).strip()[:110] for b in (sc.get("bullets") or []) if str(b).strip()][:4]
+        elif layout == "diagram":
+            item["inputs"] = [str(x).strip()[:36] for x in (sc.get("inputs") or []) if str(x).strip()][:3] or ["Input A", "Input B"]
+            item["core"] = str(sc.get("core") or "Core Process").strip()[:36]
+            item["core_sub"] = str(sc.get("core_sub") or "").strip()[:36]
+            item["outputs"] = [str(x).strip()[:36] for x in (sc.get("outputs") or []) if str(x).strip()][:3] or ["Result"]
+        elif layout == "formula":
+            item["formula"] = str(sc.get("formula") or heading).strip()[:110]
+            item["tip"] = str(sc.get("tip") or caption).strip()[:160]
+        elif layout == "compare":
+            item["left_title"] = str(sc.get("left_title") or "Side A").strip()[:40]
+            item["left_items"] = [str(x).strip()[:75] for x in (sc.get("left_items") or []) if str(x).strip()][:4]
+            item["right_title"] = str(sc.get("right_title") or "Side B").strip()[:40]
+            item["right_items"] = [str(x).strip()[:75] for x in (sc.get("right_items") or []) if str(x).strip()][:4]
+        scenes_out.append(item)
+    return {
+        "ready": True,
+        "title": str((raw or {}).get("title") or course_title).strip()[:90],
+        "badge": f"{year_label} • EXPLAINER",
+        "scenes": scenes_out[:10],
+    }
+
+
+@app.route("/api/courses/<int:cid>/video", methods=["GET", "POST"])
+def course_video(cid):
+    """Get or generate a cached multi-scene Animated Explainer Video storyboard from course sources."""
+    row = q("SELECT content FROM videos WHERE course_id=?", (cid,), one=True)
+    if request.method == "GET":
+        return jsonify(json.loads(row["content"]) if row else {"ready": False, "voices": TTS_VOICES})
+    force = bool((request.json or {}).get("force"))
+    if row and not force:
+        data = json.loads(row["content"])
+        data["voices"] = TTS_VOICES
+        return jsonify(data)
+    if over_limit("video"):
+        return too_many()
+
+    c = q("SELECT * FROM courses WHERE id=?", (cid,), one=True)
+    year_label, year_guide, _, _, _ = year_info(c["year"])
+    board_label, board_guide = board_info(c["board"] if "board" in c.keys() else "general")
+    outline = json.loads(c["outline"])
+    lesson_titles = [l["title"] for u in outline["units"] for l in u["lessons"]]
+    chunks = retrieve(cid, f"{c['topic']} {' '.join(lesson_titles[:8])}", k=8)
+
+    try:
+        raw = ask_json(
+            "You are an educational video scriptwriter and visual designer creating a crisp 6-to-8 scene animated explainer video. "
+            "Base every fact strictly on the provided study material, and match vocabulary and depth to the learner's school year and board.",
+            f"Course: {outline['title']}\nSchool year: {year_label} | Board: {board_label}\n"
+            f"Depth guidelines: {year_guide} {board_guide}\n"
+            f"Topics: {', '.join(lesson_titles)}\n\nMaterial:\n{context_block(chunks)}\n\n"
+            'Return JSON: {"title": str, "scenes": [...]}. Create 6 to 8 scenes that teach the entire topic clearly from start to finish.\n'
+            "Mix these 4 visual layouts across the scenes (use plain text — no raw LaTeX backslashes so canvas renders cleanly, e.g. use ->, CO2, x^2):\n"
+            '1) {"layout":"intro","heading":str,"subtitle":str,"bullets":[3 short lines],"narration":str (20-35 spoken words),"caption":str (1 short sentence)}\n'
+            '2) {"layout":"diagram","heading":str,"inputs":[2-3 short labels],"core":str,"core_sub":str,"outputs":[1-3 short labels],"narration":str,"caption":str}\n'
+            '3) {"layout":"formula","heading":str,"formula":str (key rule, equation, or definition),"tip":str (quick exam/memory tip),"narration":str,"caption":str}\n'
+            '4) {"layout":"compare","heading":str,"left_title":str,"left_items":[3 short points],"right_title":str,"right_items":[3 short points],"narration":str,"caption":str}\n'
+            "Always start with an 'intro' scene and include at least one 'diagram' and one 'formula' scene.",
+            max_tokens=4200,
+        )
+        data = _normalize_video(raw, outline["title"], year_label)
+        if not data["scenes"]:
+            raise ValueError("Could not generate video scenes. Please try again.")
+        q(
+            "INSERT INTO videos(course_id,content,updated) VALUES (?,?,?) "
+            "ON CONFLICT(course_id) DO UPDATE SET content=excluded.content, updated=excluded.updated",
+            (cid, json.dumps(data), datetime.datetime.utcnow().isoformat()),
+            commit=True,
+        )
+        data["voices"] = TTS_VOICES
+        return jsonify(data)
+    except Exception as e:
+        return jsonify(error=str(e)), 500
+
+
+async def _synth_edge_tts(text, voice, rate_str):
+    import edge_tts
+    comm = edge_tts.Communicate(text, voice=voice, rate=rate_str)
+    buf = bytearray()
+    async for chunk in comm.stream():
+        if chunk.get("type") == "audio":
+            buf.extend(chunk["data"])
+    return bytes(buf)
+
+
+@app.route("/api/courses/<int:cid>/video/tts", methods=["POST"])
+def course_video_tts(cid):
+    """Synthesize natural neural voiceover MP3 for a video scene using free edge-tts."""
+    d = request.json or {}
+    text = str(d.get("text") or "").strip()[:600]
+    voice = str(d.get("voice") or "en-US-AriaNeural").strip()
+    if voice not in TTS_VOICES:
+        voice = "en-US-AriaNeural"
+    if not text:
+        return jsonify(error="No narration text provided."), 400
+    try:
+        speed = max(0.75, min(1.35, float(d.get("speed", 1.0))))
+    except Exception:
+        speed = 1.0
+    pct = int(round((speed - 1.0) * 100))
+    rate_str = f"{pct:+d}%"
+    try:
+        mp3_bytes = asyncio.run(_synth_edge_tts(text, voice, rate_str))
+        if not mp3_bytes:
+            raise RuntimeError("Empty audio returned")
+        return Response(mp3_bytes, mimetype="audio/mpeg", headers={"Cache-Control": "private, max-age=3600"})
+    except Exception as e:
+        return jsonify(error=f"Neural TTS unavailable: {e}"), 503
+
+
 @app.route("/api/courses/<int:cid>/share", methods=["POST"])
 def share_course(cid):
     c = q("SELECT share_code FROM courses WHERE id=?", (cid,), one=True)
@@ -2134,8 +2417,11 @@ def clone_shared_course(code):
     src = q("SELECT * FROM courses WHERE share_code=?", (code,), one=True)
     if not src:
         return jsonify(error="Shared course not found."), 404
-    if q("SELECT COUNT(*) AS n FROM courses WHERE owner=?", (g.uid,), one=True)["n"] >= MAX_COURSES:
-        return jsonify(error=f"You can keep up to {MAX_COURSES} courses. Delete one to make room."), 400
+    max_courses = current_plan_cfg()["max_courses"]
+    if q("SELECT COUNT(*) AS n FROM courses WHERE owner=?", (g.uid,), one=True)["n"] >= max_courses:
+        if not is_pro():
+            return upgrade_required(f"Free accounts can keep up to {max_courses} courses. Upgrade to LearnIt Pro for up to {MAX_COURSES_PRO} courses!", "max_courses")
+        return jsonify(error=f"You can keep up to {max_courses} courses. Delete one to make room."), 400
     new_cid = q(
         "INSERT INTO courses(topic,level,year,board,goal,outline,created,owner) VALUES (?,?,?,?,?,?,?,?)",
         (src["topic"], src["level"], src["year"] or "adult", (src["board"] if "board" in src.keys() else "general") or "general", src["goal"], src["outline"],
@@ -2171,6 +2457,12 @@ def clone_shared_course(code):
         conn.execute(
             _sql("INSERT INTO flashcards(course_id,content,updated) VALUES (?,?,?) ON CONFLICT DO NOTHING"),
             (new_cid, fc["content"], datetime.datetime.utcnow().isoformat()),
+        )
+    vd = q("SELECT content FROM videos WHERE course_id=?", (src["id"],), one=True)
+    if vd:
+        conn.execute(
+            _sql("INSERT INTO videos(course_id,content,updated) VALUES (?,?,?) ON CONFLICT DO NOTHING"),
+            (new_cid, vd["content"], datetime.datetime.utcnow().isoformat()),
         )
     for ls in q("SELECT unit, idx, content FROM lessons WHERE course_id=?", (src["id"],)):
         if ls["content"] and ls["content"] != "{}":
@@ -2292,7 +2584,19 @@ def admin_overview():
             "SELECT * FROM reports WHERE COALESCE(resolved, 0)=0 ORDER BY id DESC LIMIT 50"
         )
     ]
-    return jsonify(counts=counts, usage_today=usage_today, reports=reports)
+    accounts_list = []
+    pro_count = 0
+    for a in q("SELECT email, name, plan, plan_until, created FROM accounts ORDER BY id DESC LIMIT 50"):
+        p_name, p_until = _account_plan_active(a)
+        if p_name == "pro":
+            pro_count += 1
+        accounts_list.append(dict(email=a["email"], name=a["name"], plan=p_name, plan_until=p_until))
+    counts["pro_accounts"] = pro_count
+    promos = [
+        dict(code=p["code"], days=p["days"], max_uses=p["max_uses"], uses=p["uses"])
+        for p in q("SELECT * FROM promo_codes ORDER BY created DESC LIMIT 30")
+    ]
+    return jsonify(counts=counts, usage_today=usage_today, reports=reports, accounts=accounts_list, promos=promos)
 
 
 @app.route("/api/admin/reports/<int:rid>/resolve", methods=["POST"])
@@ -2301,6 +2605,213 @@ def admin_resolve_report(rid):
         return jsonify(error="Forbidden"), 403
     q("UPDATE reports SET resolved=1 WHERE id=?", (rid,), commit=True)
     return jsonify(ok=True)
+
+
+
+
+# ----------------------------------------------------------------------------- Premium / Billing (Stripe + Access Codes)
+def _grant_pro_days(uid, days):
+    """Extend or set an account's Pro plan. days <= 0 grants lifetime."""
+    if days <= 0:
+        q("UPDATE accounts SET plan='pro', plan_until='lifetime' WHERE uid=?", (uid,), commit=True)
+        return "lifetime"
+    row = q("SELECT plan, plan_until FROM accounts WHERE uid=?", (uid,), one=True)
+    today = datetime.date.today()
+    base = today
+    if row and row["plan"] == "pro" and row["plan_until"] and row["plan_until"] != "lifetime":
+        try:
+            existing = datetime.date.fromisoformat(row["plan_until"])
+            if existing > today:
+                base = existing
+        except Exception:
+            pass
+    new_until = (base + datetime.timedelta(days=int(days))).isoformat()
+    q("UPDATE accounts SET plan='pro', plan_until=? WHERE uid=?", (new_until, uid), commit=True)
+    return new_until
+
+
+@app.route("/api/billing/status")
+def billing_status():
+    return jsonify(
+        signed_in=bool(g.account),
+        plan="pro" if is_pro() else "free",
+        plan_until=(g.account or {}).get("plan_until"),
+        has_stripe=bool((g.account or {}).get("has_stripe")),
+        stripe_enabled=bool(STRIPE_SECRET_KEY and STRIPE_PRICE_ID),
+        plans=PLANS,
+    )
+
+
+@app.route("/api/billing/redeem", methods=["POST"])
+def billing_redeem():
+    if not g.account:
+        return jsonify(error="Please sign in or create an account before redeeming a Pro access code."), 401
+    if over_limit("auth"):
+        return too_many()
+    code = str((request.json or {}).get("code", "")).strip().upper()
+    if not code or len(code) > 40:
+        return jsonify(error="Enter a valid Pro access code."), 400
+    promo = q("SELECT * FROM promo_codes WHERE code=?", (code,), one=True)
+    if not promo or (promo["uses"] or 0) >= (promo["max_uses"] or 1):
+        return jsonify(error="That access code is invalid or has already been used."), 404
+    q("UPDATE promo_codes SET uses=uses+1 WHERE code=?", (code,), commit=True)
+    until = _grant_pro_days(g.uid, int(promo["days"] or 30))
+    return jsonify(ok=True, plan="pro", plan_until=until)
+
+
+@app.route("/api/billing/checkout", methods=["POST"])
+def billing_checkout():
+    if not g.account:
+        return jsonify(error="Sign in or create an account first to upgrade to LearnIt Pro."), 401
+    if not (STRIPE_SECRET_KEY and STRIPE_PRICE_ID):
+        return jsonify(error="Online Stripe checkout is not enabled on this server yet. Redeem a Pro access code below or contact the site admin."), 503
+    try:
+        import stripe
+        stripe.api_key = STRIPE_SECRET_KEY
+        acct = q("SELECT email, stripe_customer_id FROM accounts WHERE uid=?", (g.uid,), one=True)
+        base_url = request.url_root.rstrip("/")
+        params = dict(
+            mode="subscription",
+            line_items=[{"price": STRIPE_PRICE_ID, "quantity": 1}],
+            success_url=base_url + "/#/billing/success",
+            cancel_url=base_url + "/#/pricing",
+            client_reference_id=g.uid,
+            metadata={"uid": g.uid, "email": acct["email"]},
+            allow_promotion_codes=True,
+        )
+        if acct["stripe_customer_id"]:
+            params["customer"] = acct["stripe_customer_id"]
+        else:
+            params["customer_email"] = acct["email"]
+        session = stripe.checkout.Session.create(**params)
+        return jsonify(url=session.url)
+    except Exception as e:
+        return jsonify(error=f"Could not start checkout: {e}"), 500
+
+
+@app.route("/api/billing/portal", methods=["POST"])
+def billing_portal():
+    if not g.account:
+        return jsonify(error="Sign in first."), 401
+    if not STRIPE_SECRET_KEY:
+        return jsonify(error="Stripe billing portal is not configured."), 503
+    acct = q("SELECT stripe_customer_id FROM accounts WHERE uid=?", (g.uid,), one=True)
+    if not acct or not acct["stripe_customer_id"]:
+        return jsonify(error="No Stripe subscription is linked to this account."), 400
+    try:
+        import stripe
+        stripe.api_key = STRIPE_SECRET_KEY
+        portal = stripe.billing_portal.Session.create(
+            customer=acct["stripe_customer_id"],
+            return_url=request.url_root.rstrip("/") + "/#/pricing",
+        )
+        return jsonify(url=portal.url)
+    except Exception as e:
+        return jsonify(error=str(e)), 500
+
+
+@app.route("/api/billing/webhook", methods=["POST"])
+def billing_webhook():
+    """Verified, idempotent Stripe webhook — single source of truth for Pro subscriptions."""
+    if not (STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET):
+        return jsonify(error="Webhook not configured"), 503
+    import stripe
+    stripe.api_key = STRIPE_SECRET_KEY
+    payload = request.get_data()
+    sig = request.headers.get("Stripe-Signature", "")
+    try:
+        event = stripe.Webhook.construct_event(payload, sig, STRIPE_WEBHOOK_SECRET)
+    except Exception:
+        return jsonify(error="Invalid signature"), 400
+
+    eid = event.get("id")
+    if eid and q("SELECT 1 FROM stripe_events WHERE id=?", (eid,), one=True):
+        return jsonify(ok=True, duplicate=True)
+    if eid:
+        q("INSERT INTO stripe_events(id,created) VALUES (?,?) ON CONFLICT DO NOTHING",
+          (eid, datetime.datetime.utcnow().isoformat()), commit=True)
+
+    etype = event.get("type")
+    obj = event.get("data", {}).get("object", {})
+
+    if etype == "checkout.session.completed":
+        uid = obj.get("client_reference_id") or (obj.get("metadata") or {}).get("uid")
+        cust_id = obj.get("customer")
+        sub_id = obj.get("subscription")
+        if uid:
+            until = (datetime.date.today() + datetime.timedelta(days=35)).isoformat()
+            q(
+                "UPDATE accounts SET plan='pro', plan_until=?, stripe_customer_id=COALESCE(?, stripe_customer_id), "
+                "stripe_sub_id=COALESCE(?, stripe_sub_id) WHERE uid=?",
+                (until, cust_id, sub_id, uid),
+                commit=True,
+            )
+    elif etype in ("customer.subscription.updated", "customer.subscription.created"):
+        cust_id = obj.get("customer")
+        status = obj.get("status")
+        period_end = obj.get("current_period_end")
+        if cust_id:
+            if status in ("active", "trialing"):
+                until = (
+                    datetime.datetime.utcfromtimestamp(int(period_end)).date().isoformat()
+                    if period_end
+                    else (datetime.date.today() + datetime.timedelta(days=35)).isoformat()
+                )
+                q("UPDATE accounts SET plan='pro', plan_until=?, stripe_sub_id=? WHERE stripe_customer_id=?",
+                  (until, obj.get("id"), cust_id), commit=True)
+            elif status in ("canceled", "unpaid", "incomplete_expired"):
+                q("UPDATE accounts SET plan='free', plan_until=NULL WHERE stripe_customer_id=?",
+                  (cust_id,), commit=True)
+    elif etype == "customer.subscription.deleted":
+        cust_id = obj.get("customer")
+        if cust_id:
+            q("UPDATE accounts SET plan='free', plan_until=NULL WHERE stripe_customer_id=?",
+              (cust_id,), commit=True)
+    elif etype == "invoice.paid":
+        cust_id = obj.get("customer")
+        if cust_id:
+            until = (datetime.date.today() + datetime.timedelta(days=35)).isoformat()
+            q("UPDATE accounts SET plan='pro', plan_until=? WHERE stripe_customer_id=?",
+              (until, cust_id), commit=True)
+
+    return jsonify(ok=True)
+
+
+@app.route("/api/admin/plan", methods=["POST"])
+def admin_set_plan():
+    if not is_admin():
+        return jsonify(error="Forbidden"), 403
+    d = request.json or {}
+    email = str(d.get("email", "")).strip().lower()
+    plan = str(d.get("plan", "pro")).strip().lower()
+    days = int(d.get("days", 30))
+    acct = q("SELECT uid, email FROM accounts WHERE email=?", (email,), one=True)
+    if not acct:
+        return jsonify(error="No registered account found with that email."), 404
+    if plan == "free":
+        q("UPDATE accounts SET plan='free', plan_until=NULL WHERE uid=?", (acct["uid"],), commit=True)
+        return jsonify(ok=True, email=email, plan="free", plan_until=None)
+    until = _grant_pro_days(acct["uid"], days)
+    return jsonify(ok=True, email=email, plan="pro", plan_until=until)
+
+
+@app.route("/api/admin/promos", methods=["POST"])
+def admin_create_promo():
+    if not is_admin():
+        return jsonify(error="Forbidden"), 403
+    d = request.json or {}
+    code = re.sub(r"[^A-Z0-9-]", "", str(d.get("code", "")).strip().upper())[:32]
+    if not code:
+        code = "PRO-" + secrets.token_hex(4).upper()
+    days = max(0, min(3650, int(d.get("days", 30))))
+    max_uses = max(1, min(1000, int(d.get("max_uses", 1))))
+    q(
+        "INSERT INTO promo_codes(code,days,max_uses,uses,created) VALUES (?,?,?,0,?) "
+        "ON CONFLICT(code) DO UPDATE SET days=excluded.days, max_uses=excluded.max_uses",
+        (code, days, max_uses, datetime.datetime.utcnow().isoformat()),
+        commit=True,
+    )
+    return jsonify(ok=True, code=code, days=days, max_uses=max_uses)
 
 
 if __name__ == "__main__":

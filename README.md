@@ -65,3 +65,14 @@ Render's free tier resets local disk storage whenever the app sleeps or redeploy
 - **COPPA Under-13 Age Gate**: Account creation requires 13+ / parent confirmation while letting younger students learn anonymously without an email.
 - **Offline Study Mode (IndexedDB) + ⚡ Lite FX Toggle**: Caches opened courses, teaching cards, flashcards, and cheat sheets for offline reading, and auto-enables Lite FX on low-RAM phones for smooth 60 FPS.
 - **Automated Free Weekly DB Backups**: `.github/workflows/db-backup.yml` runs `pg_dump` every Sunday against your `DATABASE_URL` secret (works with Neon Free or Supabase).
+
+## New in v12 (LearnIt Pro / Premium System)
+- **Free vs. Pro Tiers**: Pro unlocks `gemini-3.8-flash` (Pro AI Brain), 50 courses (vs. 5), 6× daily limits (20 courses & 400 tutor chats/day), **Timed Exam Mode**, **Printable 1-Page Cheat Sheets**, **Deep Scanned PDF OCR** (25 pages vs. 4), and up to 15 files per upload.
+- **Stripe Subscriptions + Verified Idempotent Webhook**: Set `STRIPE_SECRET_KEY`, `STRIPE_PRICE_ID`, and `STRIPE_WEBHOOK_SECRET` in Render to accept real card subscriptions (`POST /api/billing/checkout`, `/portal`, `/webhook`) with `stripe_events` deduplication.
+- **Pro Access / Promo Codes (Zero-Setup)**: Generate single-use or multi-use access codes (`PRO-XXXX-XXXX`, 30d / 90d / 1yr / Lifetime) right from `#/admin`, and users can redeem them inside the **✦ Upgrade** modal immediately without needing Stripe.
+- **Admin One-Click Grant/Revoke**: Grant or revoke Pro for any user email directly inside `#/admin`.
+
+## New in v13 (Animated Explainer Video Studio with Voiceover)
+- **Video Tab**: Turns any course's uploaded PDFs, PPTX, photos, or web notes into a 6–8 scene 720p HD animated explainer video (Title/Bullets, Animated Flow Diagrams, Key Formulas + Exam Tips, and Side-by-Side Comparisons).
+- **Synced Neural Voiceover (`edge-tts`)**: Choose from 5 free neural voices (US, Indian, and UK accents) via `POST /api/courses/<cid>/video/tts`, with automatic fallback to browser `speechSynthesis` when offline.
+- **Download Narrated `.webm` Video**: Mixes the 720p Canvas animation and neural voiceover audio directly in the browser via `AudioContext` + `MediaRecorder` at zero extra server cost.

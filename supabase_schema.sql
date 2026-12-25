@@ -1,4 +1,4 @@
--- LearnIt v11 schema for PostgreSQL (Neon Free or Supabase)
+-- LearnIt v13 schema for PostgreSQL (Neon Free or Supabase)
 -- app.py creates and migrates all tables automatically on startup when DATABASE_URL is set.
 
 CREATE TABLE IF NOT EXISTS courses(
@@ -52,6 +52,12 @@ CREATE TABLE IF NOT EXISTS concepts(
 );
 
 CREATE TABLE IF NOT EXISTS flashcards(
+  course_id INT PRIMARY KEY,
+  content TEXT,
+  updated TEXT
+);
+
+CREATE TABLE IF NOT EXISTS videos(
   course_id INT PRIMARY KEY,
   content TEXT,
   updated TEXT
@@ -115,7 +121,11 @@ CREATE TABLE IF NOT EXISTS accounts(
   email TEXT UNIQUE NOT NULL,
   name TEXT DEFAULT '',
   pw_hash TEXT NOT NULL,
-  created TEXT
+  created TEXT,
+  plan TEXT DEFAULT 'free',
+  plan_until TEXT,
+  stripe_customer_id TEXT,
+  stripe_sub_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS sessions(
@@ -130,6 +140,19 @@ CREATE TABLE IF NOT EXISTS reset_tokens(
   uid TEXT NOT NULL,
   email TEXT NOT NULL,
   expires TEXT
+);
+
+CREATE TABLE IF NOT EXISTS promo_codes(
+  code TEXT PRIMARY KEY,
+  days INT DEFAULT 30,
+  max_uses INT DEFAULT 1,
+  uses INT DEFAULT 0,
+  created TEXT
+);
+
+CREATE TABLE IF NOT EXISTS stripe_events(
+  id TEXT PRIMARY KEY,
+  created TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_courses_owner ON courses(owner);

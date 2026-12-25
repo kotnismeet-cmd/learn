@@ -868,3 +868,41 @@ $("#chatForm").onsubmit = async e => {
 };
 
 route();
+
+/* ------------------------------------------------------------------ PWA & interactive hover spotlight */
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  });
+}
+
+let deferredInstall = null;
+window.addEventListener("beforeinstallprompt", e => {
+  e.preventDefault();
+  deferredInstall = e;
+  const btn = $("#installBtn");
+  if (btn) btn.classList.remove("hidden");
+});
+window.addEventListener("appinstalled", () => {
+  deferredInstall = null;
+  const btn = $("#installBtn");
+  if (btn) btn.classList.add("hidden");
+});
+if ($("#installBtn")) {
+  $("#installBtn").onclick = async () => {
+    if (!deferredInstall) return;
+    deferredInstall.prompt();
+    try { await deferredInstall.userChoice; } catch {}
+    deferredInstall = null;
+    $("#installBtn").classList.add("hidden");
+  };
+}
+
+// Cursor-tracking holographic spotlight on cards
+document.addEventListener("pointermove", e => {
+  const card = e.target.closest?.(".card, .sync-banner, .cs-sec, .fc-card");
+  if (!card) return;
+  const r = card.getBoundingClientRect();
+  card.style.setProperty("--mx", (e.clientX - r.left) + "px");
+  card.style.setProperty("--my", (e.clientY - r.top) + "px");
+}, { passive: true });

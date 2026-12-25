@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: learnit
+    runtime: python
+    plan: free
+    healthCheckPath: /healthz
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 8 --worker-class gthread --timeout 180
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: MAIL_FROM
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_FALLBACK_MODELS
+        value: gemini-3.8-flash,gemini-4-hydrogen
+      - key: MAX_CONCURRENT_AI
+        value: "4"
+      - key: MAX_UPLOAD_MB
+        value: "50"
+      - key: MAX_FILES_PER_UPLOAD
+        value: "15"

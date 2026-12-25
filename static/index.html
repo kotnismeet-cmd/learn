@@ -35,6 +35,7 @@
     <span id="xp" class="pill"><i class="x"></i>0 XP</span>
     <button id="liteBtn" class="pill sfx-pill" type="button" title="Toggle Lite FX mode for faster performance on older phones">⚡ Lite</button>
     <button id="sfxBtn" class="pill sfx-pill" type="button" title="Toggle futuristic UI sound effects">✦ SFX</button>
+    <button id="proBtn" class="pill pro-pill" type="button" title="View LearnIt Pro features & upgrade">✦ Upgrade</button>
     <button id="adminBtn" class="pill install-pill hidden" type="button" title="Admin dashboard">⚙ Admin</button>
     <button id="installBtn" class="pill install-pill hidden" type="button" title="Install LearnIt as an app">⬇ Install</button>
     <button id="authBtn" class="pill auth-pill" type="button">Sign in</button>
@@ -91,6 +92,56 @@
       <p class="small" id="acctEmail" style="margin:0 0 14px"></p>
       <p class="small">Neural profile active — your courses, streaks and mastery sync automatically across devices.</p>
       <p style="margin-top:16px"><button class="btn ghost" id="logoutBtn" type="button" style="width:100%">Sign out</button></p>
+    </div>
+  </div>
+</div>
+
+
+<div id="proModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="proTitle">
+  <div class="modal-card pro-modal-card">
+    <div class="modal-head">
+      <div>
+        <div class="eyebrow" style="margin-bottom:6px">LearnIt Pro</div>
+        <h3 id="proTitle">Unlock the Full Neural OS</h3>
+      </div>
+      <button id="proClose" class="x" type="button" aria-label="Close">✕</button>
+    </div>
+    <div id="proReason" class="pro-reason hidden"></div>
+    <div id="proActiveBox" class="sync-banner on hidden" style="margin:12px 0">
+      <div><b>✦ LearnIt Pro Active</b><div class="small" id="proUntilTxt"></div></div>
+      <button class="btn ghost hidden" id="manageSubBtn" type="button" style="padding:8px 14px;font-size:13px">Manage billing</button>
+    </div>
+    <div class="plan-grid">
+      <div class="plan-card">
+        <div class="plan-head"><b>Free</b><span class="plan-price">$0</span></div>
+        <ul class="plan-list">
+          <li>Up to <span id="freeMaxCourses">5</span> saved courses</li>
+          <li>3 new courses &amp; 60 tutor chats / day</li>
+          <li>Fast Gemini Flash-Lite engine</li>
+          <li>Up to 5 files / upload · 4 OCR pages</li>
+          <li>Lessons, Quizzes, Revision &amp; Flashcards</li>
+        </ul>
+      </div>
+      <div class="plan-card pro">
+        <div class="plan-head"><b>✦ LearnIt Pro</b><span class="plan-price" id="proPriceTxt">$7 / month</span></div>
+        <ul class="plan-list">
+          <li>Up to <span id="proMaxCourses">50</span> saved courses</li>
+          <li><b>6× daily limits</b> (20 courses &amp; 400 tutor chats/day)</li>
+          <li><b>Pro AI Brain</b> (Gemini 3.8 Flash priority)</li>
+          <li><b>Timed Exam Mode</b> (real exam simulator)</li>
+          <li><b>Printable 1-Page Cheat Sheets</b> (PDF export)</li>
+          <li><b>Deep OCR</b> (25 scanned pages · 15 files/upload)</li>
+        </ul>
+        <button class="btn" id="upgradeGoBtn" type="button" style="width:100%;margin-top:12px">Upgrade to Pro</button>
+      </div>
+    </div>
+    <div class="redeem-box">
+      <label style="margin-top:0">Have a Pro access code?</label>
+      <form id="redeemForm" class="row" style="gap:8px;margin-top:4px">
+        <input type="text" id="promoIn" placeholder="e.g. PRO-XXXX-XXXX" autocomplete="off" style="flex:1;margin:0;text-transform:uppercase">
+        <button class="btn ghost" id="redeemBtn" style="padding:11px 16px">Redeem</button>
+      </form>
+      <div id="redeemMsg" class="small" style="margin-top:6px;font-weight:700"></div>
     </div>
   </div>
 </div>

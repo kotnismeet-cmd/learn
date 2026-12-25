@@ -418,3 +418,29 @@ body.lite-fx *{animation:none!important}
 .stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:14px 0}
 .stat-tile{padding:14px;border-radius:14px;background:var(--card);border:1px solid var(--line);text-align:center}
 .stat-tile b{display:block;font:800 24px var(--hud);color:var(--teal);margin-bottom:4px}
+/* ✦ LearnIt Pro / Premium UI */
+.pro-pill{cursor:pointer;color:#fde68a;border-color:rgba(251,191,36,.52);background:linear-gradient(135deg,rgba(251,191,36,.14),rgba(124,92,255,.16));font-weight:700}
+.pro-pill:hover{border-color:#fbbf24;box-shadow:0 8px 24px rgba(251,191,36,.28)}
+.pro-pill.active{color:#04131c;border-color:transparent;background:linear-gradient(135deg,#fbbf24,#00f5d4);box-shadow:0 0 22px rgba(251,191,36,.35)}
+.pro-tag{display:inline-block;margin-left:6px;padding:2px 7px;border-radius:999px;font:700 10px var(--hud);letter-spacing:.08em;vertical-align:middle;color:#04131c;background:linear-gradient(135deg,#fbbf24,#00f5d4)}
+.pro-modal-card{width:min(680px,100%);max-height:90vh;overflow-y:auto}
+.pro-reason{margin:12px 0 6px;padding:11px 14px;border-radius:12px;border:1px solid rgba(251,191,36,.55);background:rgba(251,191,36,.12);font-size:13px;font-weight:700;color:var(--fg)}
+.plan-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin:14px 0}
+.plan-card{padding:18px;border-radius:18px;border:1px solid var(--line);background:var(--card);display:flex;flex-direction:column}
+.plan-card.pro{border-color:var(--teal);background:linear-gradient(155deg,rgba(124,92,255,.18),rgba(0,245,212,.11));box-shadow:0 0 30px rgba(0,245,212,.16)}
+.plan-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:10px}
+.plan-head b{font:800 18px var(--display)}
+.plan-price{font:700 14px var(--mono);color:var(--teal)}
+.plan-list{margin:0;padding-left:1.2em;font-size:13.5px;line-height:1.65;color:var(--fg);flex:1}
+.plan-list li{margin:4px 0}
+.redeem-box{margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
+/* 🎬 Animated Explainer Video Studio */
+.vid-stage{position:relative;border-radius:20px;overflow:hidden;border:1px solid var(--line-hi);background:#030612;box-shadow:var(--shadow-hi);margin:14px 0}
+.vid-stage canvas{display:block;width:100%;height:auto;aspect-ratio:16/9}
+.vid-controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:12px 16px;background:var(--surface);border-top:1px solid var(--line)}
+.vid-scrub{width:100%;accent-color:var(--teal);cursor:pointer;margin:0}
+.vid-scenes{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px;margin-top:14px}
+.vid-scene-btn{text-align:left;padding:11px 13px;border-radius:14px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;transition:border-color .18s,transform .18s,box-shadow .18s}
+.vid-scene-btn:hover{border-color:var(--teal);transform:translateY(-2px)}
+.vid-scene-btn.on{border-color:var(--teal);background:var(--sel-bg);box-shadow:0 0 18px var(--teal-glow)}
+.vid-scene-btn small{display:block;font:700 10px var(--mono);color:var(--teal);letter-spacing:.08em;text-transform:uppercase;margin-bottom:3px}

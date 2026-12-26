@@ -1,5 +1,5 @@
 /* LearnIt Service Worker — App Shell caching + offline fallback */
-const CACHE_NAME = "learnit-shell-v13";
+const CACHE_NAME = "learnit-shell-v14";
 const SHELL_ASSETS = [
   "/",
   "/style.css",

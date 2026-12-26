@@ -243,7 +243,7 @@ if ($("#upgradeGoBtn")) {
       const r = await post("/billing/checkout", {});
       if (r.url) location.href = r.url;
     } catch (err) {
-      alert(err.message);
+      toast(err.message, "err");
       b.disabled = false; b.textContent = "Upgrade to Pro";
     }
   };
@@ -255,7 +255,7 @@ if ($("#manageSubBtn")) {
     try {
       const r = await post("/billing/portal", {});
       if (r.url) location.href = r.url;
-    } catch (err) { alert(err.message); b.disabled = false; b.textContent = "Manage billing"; }
+    } catch (err) { toast(err.message, "err"); b.disabled = false; b.textContent = "Manage billing"; }
   };
 }
 
@@ -391,7 +391,7 @@ $("#logoutBtn").onclick = async () => {
     await refreshAuth();
     location.hash = "";
     route();
-  } catch (err) { alert(err.message); }
+  } catch (err) { toast(err.message, "err"); }
 };
 
 async function refreshStats() {
@@ -515,7 +515,7 @@ async function showHome() {
   $("#wipe").onclick = async e => {
     const b = e.target;
     if (!b.dataset.arm) { b.dataset.arm = 1; b.textContent = "Click again to delete everything"; b.classList.add("red"); setTimeout(() => { if (b.isConnected) { delete b.dataset.arm; b.textContent = "Delete all my data"; b.classList.remove("red"); } }, 4000); return; }
-    try { await api("/me", { method: "DELETE" }); location.hash = ""; location.reload(); } catch (err) { alert(err.message); }
+    try { await api("/me", { method: "DELETE" }); location.hash = ""; location.reload(); } catch (err) { toast(err.message, "err"); }
   };
   const form = $("#newForm");
   let webTouched = false;
@@ -637,6 +637,21 @@ async function showHome() {
 
 /* ------------------------------------------------------------------ course page */
 let tab = "path";
+
+function toast(msg, kind = "info", ms = 3600) {
+  let stack = $("#toastStack");
+  if (!stack) {
+    stack = document.createElement("div");
+    stack.id = "toastStack";
+    document.body.appendChild(stack);
+  }
+  const el = document.createElement("div");
+  el.className = "toast" + (kind === "err" ? " err" : kind === "ok" ? " ok" : "");
+  el.textContent = String(msg || "");
+  stack.appendChild(el);
+  setTimeout(() => { el.classList.add("out"); setTimeout(() => el.remove(), 260); }, ms);
+}
+
 const fmtDate = d => new Date(d + "T00:00:00").toLocaleDateString(undefined, { day: "numeric", month: "short" });
 async function showCourse(id) {
   let offlineCourse = false;
@@ -645,7 +660,7 @@ async function showCourse(id) {
     cacheSet("course_" + id, course);
   } catch (err) {
     const cached = await cacheGet("course_" + id);
-    if (!cached) { alert(err.message); location.hash = ""; return; }
+    if (!cached) { toast(err.message, "err"); location.hash = ""; return; }
     course = cached;
     offlineCourse = true;
   }
@@ -677,12 +692,23 @@ async function showCourse(id) {
     try {
       const r = await post(`/courses/${course.id}/share`, {});
       if (navigator.clipboard) await navigator.clipboard.writeText(r.url).catch(() => {});
-      prompt("Share this link so anyone can add this course to their LearnIt account:", r.url);
-    } catch (err) { alert(err.message); }
+      toast("Share link copied to clipboard!", "ok"); prompt("Share this link so anyone can add this course to their LearnIt account:", r.url);
+    } catch (err) { toast(err.message, "err"); }
     finally { b.disabled = false; b.textContent = "Share course"; }
   };
-  app.querySelectorAll(".tab").forEach(b => { b.classList.toggle("on", b.dataset.t === tab); b.onclick = () => { stopVideoStudio(); tab = b.dataset.t; showCourse(id); }; });
-  ({ path: renderPath, revise: renderRevise, quiz: renderQuizTab, cards: renderCardsTab, video: renderVideoTab, mastery: renderMastery, sources: renderSources })[tab]();
+  const tabViews = { path: renderPath, revise: renderRevise, quiz: renderQuizTab, cards: renderCardsTab, video: renderVideoTab, mastery: renderMastery, sources: renderSources };
+  const switchTab = nextTab => {
+    stopVideoStudio();
+    stopSpeech();
+    tab = nextTab;
+    app.querySelectorAll(".tab").forEach(x => x.classList.toggle("on", x.dataset.t === tab));
+    (tabViews[tab] || renderPath)();
+  };
+  app.querySelectorAll(".tab").forEach(b => {
+    b.classList.toggle("on", b.dataset.t === tab);
+    b.onclick = () => switchTab(b.dataset.t);
+  });
+  (tabViews[tab] || renderPath)();
 }
 
 function renderPath() {
@@ -715,7 +741,7 @@ function renderRevise() {
       const d = await post(`/courses/${course.id}/revise`, {});
       if (d.empty) return showCourse(course.id);
       runSession({ title: "Revision", exercises: d.exercises, cards: [], sid: d.sid, kind: "revise" });
-    } catch (err) { alert(err.message); renderRevise(); }
+    } catch (err) { toast(err.message, "err"); renderRevise(); }
   };
 }
 
@@ -741,7 +767,7 @@ function renderQuizTab() {
       const n = +$("#qN").value, exam = $("#qExam").checked;
       const d = await post(`/courses/${course.id}/quiz`, { n, focus: $("#qFocus").value, exam });
       runSession({ title: exam ? "Exam" : "Mastery quiz", exercises: d.exercises, cards: [], sid: d.sid, kind: "quiz", exam, timer: exam ? Math.round(n * 75) : 0 });
-    } catch (err) { if (err.upgrade_required) openProModal(err.message); else alert(err.message); renderQuizTab(); }
+    } catch (err) { if (err.upgrade_required) openProModal(err.message); else toast(err.message, "err"); renderQuizTab(); }
   };
 }
 
@@ -764,7 +790,7 @@ async function showShared(code) {
     $("#cloneBtn").onclick = async e => {
       e.target.disabled = true; e.target.innerHTML = '<span class="spin"></span>Copying to your account…';
       try { const r = await post("/share/" + code + "/clone", {}); location.hash = "#/course/" + r.id; }
-      catch (err) { alert(err.message); e.target.disabled = false; e.target.textContent = "Add to my courses"; }
+      catch (err) { toast(err.message, "err"); e.target.disabled = false; e.target.textContent = "Add to my courses"; }
     };
   } catch (err) {
     app.innerHTML = `<div class="card"><h3>Shared course unavailable</h3><p class="small">${esc(err.message)}</p><p><a href="#/" class="btn">Go home</a></p></div>`;
@@ -792,7 +818,7 @@ async function renderCardsTab() {
     $("#genFc").onclick = async e => {
       e.target.disabled = true; e.target.innerHTML = '<span class="spin"></span>Creating flashcards &amp; cheat sheet…';
       try { fcState.data = await post(`/courses/${course.id}/flashcards`, {}); cacheSet("fc_" + course.id, fcState.data); renderCardsTab(); }
-      catch (err) { alert(err.message); renderCardsTab(); }
+      catch (err) { toast(err.message, "err"); renderCardsTab(); }
     };
     return;
   }
@@ -842,7 +868,7 @@ async function renderCardsTab() {
   $("#regenFc").onclick = async e => {
     e.target.disabled = true; e.target.innerHTML = '<span class="spin"></span>Regenerating…';
     try { fcState.data = await post(`/courses/${course.id}/flashcards`, { force: true }); fcState.idx = 0; fcState.flipped = false; renderCardsTab(); }
-    catch (err) { alert(err.message); renderCardsTab(); }
+    catch (err) { toast(err.message, "err"); renderCardsTab(); }
   };
   if ($("#fcCard")) {
     $("#fcCard").onclick = () => { stopSpeech(); fcState.flipped = !fcState.flipped; renderCardsTab(); };
@@ -1171,7 +1197,7 @@ async function renderVideoTab() {
         renderVideoTab();
       } catch (err) {
         if (err.upgrade_required) openProModal(err.message);
-        else alert(err.message);
+        else toast(err.message, "err");
         renderVideoTab();
       }
     };
@@ -1334,12 +1360,12 @@ async function renderVideoTab() {
       vidState.data = d; vidState.idx = 0; vidState.audioCache = {};
       cacheSet("video_" + course.id, d);
       renderVideoTab();
-    } catch (err) { alert(err.message); renderVideoTab(); }
+    } catch (err) { toast(err.message, "err"); renderVideoTab(); }
   };
 
   // Download full narrated 720p .webm video (Canvas + Web Audio neural voice mix)
   $("#vExport").onclick = async e => {
-    if (typeof MediaRecorder === "undefined") return alert("Video export is not supported in this browser. Try Chrome or Edge.");
+    if (typeof MediaRecorder === "undefined") return toast("Video export is not supported in this browser. Try Chrome, Edge, or Safari 16+.", "err");
     stopVideoStudio();
     vidState.recording = true;
     const btn = e.target;
@@ -1371,12 +1397,17 @@ async function renderVideoTab() {
 
       const canvasStream = canvas.captureStream(24);
       const tracks = [...canvasStream.getVideoTracks(), ...(hasVoice ? dest.stream.getAudioTracks() : [])];
-      const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9,opus")
-        ? "video/webm;codecs=vp9,opus"
-        : MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus")
-          ? "video/webm;codecs=vp8,opus"
-          : "video/webm";
-      const recorder = new MediaRecorder(new MediaStream(tracks), { mimeType: mime, videoBitsPerSecond: 2_800_000 });
+      const mimeCandidates = [
+        "video/webm;codecs=vp9,opus",
+        "video/webm;codecs=vp8,opus",
+        "video/webm",
+        "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+        "video/mp4",
+      ];
+      const mime = mimeCandidates.find(m => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) || "";
+      const isMp4 = mime.startsWith("video/mp4");
+      const recOpts = mime ? { mimeType: mime, videoBitsPerSecond: 2_800_000 } : { videoBitsPerSecond: 2_800_000 };
+      const recorder = new MediaRecorder(new MediaStream(tracks), recOpts);
       const chunks = [];
       recorder.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
       const donePromise = new Promise(res => { recorder.onstop = res; });
@@ -1414,10 +1445,10 @@ async function renderVideoTab() {
       await donePromise;
       await actx.close().catch(() => {});
 
-      const outBlob = new Blob(chunks, { type: "video/webm" });
+      const outBlob = new Blob(chunks, { type: isMp4 ? "video/mp4" : "video/webm" });
       const a = document.createElement("a");
       a.href = URL.createObjectURL(outBlob);
-      a.download = (data.title || "learnit-explainer").toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 48) + "-explainer.webm";
+      a.download = (data.title || "learnit-explainer").toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 48) + (isMp4 ? "-explainer.mp4" : "-explainer.webm");
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 5000);
       msg.textContent = hasVoice
@@ -1474,7 +1505,7 @@ function renderSources() {
       }
       showCourse(course.id);
     } catch (err) {
-      alert(err.message);
+      toast(err.message, "err");
       showCourse(course.id);
     }
   };
@@ -1495,7 +1526,7 @@ async function startLesson(u, l) {
     if (cached && cached.cards && cached.cards.length) {
       runSession({ title: cached.title, cards: cached.cards, exercises: [], kind: "lesson", unit: u, idx: l, offlineStudy: true });
     } else {
-      alert(err.message);
+      toast(err.message, "err");
     }
   }
 }
@@ -1660,7 +1691,7 @@ function runSession(s) {
         locked = false;
         check.disabled = false;
         check.textContent = "Check";
-        alert(err.message);
+        toast(err.message, "err");
         return;
       }
 
@@ -1731,7 +1762,7 @@ function runSession(s) {
       finalXp = xp + 10 + (s.kind === "lesson" && s.prevBest > 0 && finalScore > s.prevBest ? 20 : 0);
     }
 
-    const payload = { kind: s.kind === "lesson" ? "lesson" : "quiz", unit: s.unit, idx: s.idx, results: finalResults, xp: finalXp, score: finalScore };
+    const payload = { sid: s.sid, kind: s.kind === "lesson" ? "lesson" : "quiz", unit: s.unit, idx: s.idx, results: finalResults, xp: finalXp, score: finalScore };
     try { await post(`/courses/${course.id}/result`, payload); }
     catch { await queueResult(course.id, payload); }
 
@@ -1843,7 +1874,7 @@ async function showAdmin() {
     app.querySelectorAll(".resRep").forEach(b => b.onclick = async e => {
       e.target.disabled = true; e.target.textContent = "Resolving…";
       try { await post(`/admin/reports/${b.dataset.rid}/resolve`, {}); showAdmin(); }
-      catch (err) { alert(err.message); e.target.disabled = false; e.target.textContent = "Mark resolved"; }
+      catch (err) { toast(err.message, "err"); e.target.disabled = false; e.target.textContent = "Mark resolved"; }
     });
   } catch (err) {
     app.innerHTML = `<div class="card"><h3>Admin access required</h3><p class="small">${esc(err.message)}</p><p><a href="#/" class="btn">Go home</a></p></div>`;

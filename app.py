@@ -33,7 +33,7 @@ from google.genai import types
 import requests
 from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
-from flask import Flask, Response, g, has_app_context, jsonify, request, send_from_directory
+from flask import Flask, Response, g, jsonify, request, send_from_directory
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -54,6 +54,13 @@ STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "").strip()
 STRIPE_PRICE_ID = os.getenv("STRIPE_PRICE_ID", "").strip()
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
 PRO_PRICE_LABEL = os.getenv("PRO_PRICE_LABEL", "$7 / month")
+DEFAULT_TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AriaNeural")
+TTS_VOICES = {
+    "en-US-AriaNeural": "Aria (US · Friendly)",
+    "en-US-GuyNeural": "Guy (US · Clear)",
+    "en-IN-NeerjaNeural": "Neerja (India · Clear)",
+    "en-GB-SoniaNeural": "Sonia (UK · Warm)",
+}
 DB_PATH = os.getenv("DB_PATH", "learnit.db")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 if DATABASE_URL.startswith("postgres://"):
@@ -224,35 +231,11 @@ def _close_thread_db():
     _db_local.conn = None
 
 
-def _is_pg_retryable(conn, exc):
-    if getattr(conn, "closed", False) or getattr(conn, "broken", False):
-        return True
-    retry_types = (
-        psycopg.OperationalError,
-        psycopg.InterfaceError,
-        psycopg.errors.IdleInTransactionSessionTimeout,
-        psycopg.errors.AdminShutdown,
-        psycopg.errors.CrashShutdown,
-        psycopg.errors.CannotConnectNow,
-    )
-    return isinstance(exc, retry_types)
-
-
 def get_db():
     conn = getattr(_db_local, "conn", None)
     if IS_PG:
-        if conn is None or getattr(conn, "closed", True) or getattr(conn, "broken", False):
-            _close_thread_db()
-            kw = dict(
-                row_factory=dict_row,
-                prepare_threshold=None,
-                connect_timeout=15,
-                autocommit=True,
-                keepalives=1,
-                keepalives_idle=30,
-                keepalives_interval=10,
-                keepalives_count=5,
-            )
+        if conn is None or getattr(conn, "closed", True):
+            kw = dict(row_factory=dict_row, prepare_threshold=None, connect_timeout=15)
             if "sslmode=" not in DATABASE_URL:
                 kw["sslmode"] = "require"
             conn = psycopg.connect(DATABASE_URL, **kw)
@@ -284,23 +267,20 @@ def q(sql, args=(), one=False, commit=False, returning_id=False):
             cur = conn.execute(stmt, args)
             if returning_id:
                 rid = cur.fetchone()["id"] if IS_PG else cur.lastrowid
-                if not IS_PG:
-                    conn.commit()
+                conn.commit()
                 return rid
             if commit:
-                if not IS_PG:
-                    conn.commit()
+                conn.commit()
                 return None if IS_PG else cur.lastrowid
             rows = cur.fetchall()
             return (rows[0] if rows else None) if one else rows
         except Exception as e:
             if IS_PG:
-                if not getattr(conn, "autocommit", False):
-                    try:
-                        conn.rollback()
-                    except Exception:
-                        pass
-                if attempt == 0 and _is_pg_retryable(conn, e):
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                if attempt == 0 and isinstance(e, (psycopg.OperationalError, psycopg.InterfaceError)):
                     _close_thread_db()
                     continue
             raise
@@ -361,14 +341,12 @@ LIMITS = {"course": int(os.getenv("LIMIT_COURSES_PER_DAY", 3)),
           "quiz": int(os.getenv("LIMIT_QUIZZES_PER_DAY", 15)),
           "chat": int(os.getenv("LIMIT_CHAT_PER_DAY", 60)),
           "source": int(os.getenv("LIMIT_SOURCES_PER_DAY", 10)),
-          "video": int(os.getenv("LIMIT_VIDEOS_PER_DAY", 5)),
           "auth": int(os.getenv("LIMIT_AUTH_PER_DAY", 40))}
 PRO_LIMITS = {"course": int(os.getenv("PRO_LIMIT_COURSES_PER_DAY", 20)),
               "lesson": int(os.getenv("PRO_LIMIT_LESSONS_PER_DAY", 200)),
               "quiz": int(os.getenv("PRO_LIMIT_QUIZZES_PER_DAY", 100)),
               "chat": int(os.getenv("PRO_LIMIT_CHAT_PER_DAY", 400)),
               "source": int(os.getenv("PRO_LIMIT_SOURCES_PER_DAY", 50)),
-              "video": int(os.getenv("PRO_LIMIT_VIDEOS_PER_DAY", 30)),
               "auth": int(os.getenv("LIMIT_AUTH_PER_DAY", 40))}
 MAX_COURSES_FREE = int(os.getenv("MAX_COURSES_FREE", os.getenv("MAX_COURSES_PER_USER", 5)))
 MAX_COURSES_PRO = int(os.getenv("MAX_COURSES_PRO", 50))
@@ -416,8 +394,6 @@ def _account_plan_active(row):
 
 
 def is_pro():
-    if not has_app_context():
-        return False
     acct = getattr(g, "account", None)
     return bool(acct and (acct.get("is_admin") or acct.get("plan") == "pro"))
 
@@ -562,8 +538,6 @@ def finalize_response(resp):
 
 
 def is_admin():
-    if not has_app_context():
-        return False
     acct = getattr(g, "account", None)
     return bool(acct and acct.get("is_admin"))
 
@@ -731,7 +705,7 @@ def ask(system, user=None, messages=None, max_tokens=3000, web=False, json_mode=
         cfg["response_mime_type"] = "application/json"
     config = types.GenerateContentConfig(**cfg)
 
-    primary = PRO_MODEL if is_pro() else MODEL
+    primary = PRO_MODEL if (getattr(g, "account", None) and is_pro()) else MODEL
     models_to_try = []
     for m in [primary, MODEL] + FALLBACK_MODELS:
         if m and m not in models_to_try:
@@ -870,7 +844,7 @@ def _extract_with_vision(data, mime_type, label):
         types.Part.from_text(text=prompt),
     ]
     config = types.GenerateContentConfig(max_output_tokens=4000)
-    primary = PRO_MODEL if is_pro() else MODEL
+    primary = PRO_MODEL if (getattr(g, "account", None) and is_pro()) else MODEL
     models_to_try = []
     for m in [primary, MODEL] + FALLBACK_MODELS:
         if m and m not in models_to_try:
@@ -2269,75 +2243,40 @@ def course_flashcards(cid):
 
 
 
-TTS_VOICES = {
-    "en-US-AriaNeural": "Aria (US Female)",
-    "en-US-GuyNeural": "Guy (US Male)",
-    "en-IN-NeerjaNeural": "Neerja (India Female)",
-    "en-IN-PrabhatNeural": "Prabhat (India Male)",
-    "en-GB-SoniaNeural": "Sonia (UK Female)",
-}
+def _synthesize_tts_mp3(text, voice):
+    """Generate natural neural MP3 narration using edge-tts (free, no API key required)."""
+    import edge_tts
 
+    async def _run():
+        comm = edge_tts.Communicate(text, voice)
+        buf = bytearray()
+        async for chunk in comm.stream():
+            if chunk["type"] == "audio":
+                buf.extend(chunk["data"])
+        return bytes(buf)
 
-def _normalize_video(raw, course_title, year_label):
-    scenes_out = []
-    for idx, sc in enumerate((raw or {}).get("scenes") or []):
-        if not isinstance(sc, dict):
-            continue
-        layout = str(sc.get("layout") or "intro").strip().lower()
-        if layout not in ("intro", "diagram", "formula", "compare"):
-            layout = "intro"
-        heading = str(sc.get("heading") or f"Part {idx + 1}").strip()[:90]
-        narration = str(sc.get("narration") or sc.get("caption") or heading).strip()[:500]
-        caption = str(sc.get("caption") or narration).strip()[:160]
-        dur = sc.get("duration")
-        try:
-            dur = max(4.0, min(14.0, float(dur)))
-        except Exception:
-            dur = max(4.5, min(12.0, len(narration.split()) / 2.4))
-        item = {
-            "layout": layout,
-            "heading": heading,
-            "subtitle": str(sc.get("subtitle") or "").strip()[:120],
-            "narration": narration,
-            "caption": caption,
-            "duration": round(dur, 1),
-        }
-        if layout == "intro":
-            item["bullets"] = [str(b).strip()[:110] for b in (sc.get("bullets") or []) if str(b).strip()][:4]
-        elif layout == "diagram":
-            item["inputs"] = [str(x).strip()[:36] for x in (sc.get("inputs") or []) if str(x).strip()][:3] or ["Input A", "Input B"]
-            item["core"] = str(sc.get("core") or "Core Process").strip()[:36]
-            item["core_sub"] = str(sc.get("core_sub") or "").strip()[:36]
-            item["outputs"] = [str(x).strip()[:36] for x in (sc.get("outputs") or []) if str(x).strip()][:3] or ["Result"]
-        elif layout == "formula":
-            item["formula"] = str(sc.get("formula") or heading).strip()[:110]
-            item["tip"] = str(sc.get("tip") or caption).strip()[:160]
-        elif layout == "compare":
-            item["left_title"] = str(sc.get("left_title") or "Side A").strip()[:40]
-            item["left_items"] = [str(x).strip()[:75] for x in (sc.get("left_items") or []) if str(x).strip()][:4]
-            item["right_title"] = str(sc.get("right_title") or "Side B").strip()[:40]
-            item["right_items"] = [str(x).strip()[:75] for x in (sc.get("right_items") or []) if str(x).strip()][:4]
-        scenes_out.append(item)
-    return {
-        "ready": True,
-        "title": str((raw or {}).get("title") or course_title).strip()[:90],
-        "badge": f"{year_label} • EXPLAINER",
-        "scenes": scenes_out[:10],
-    }
+    return asyncio.run(_run())
 
 
 @app.route("/api/courses/<int:cid>/video", methods=["GET", "POST"])
 def course_video(cid):
-    """Get or generate a cached multi-scene Animated Explainer Video storyboard from course sources."""
+    """Get or generate a cached multi-scene Animated Explainer Video storyboard from course material."""
     row = q("SELECT content FROM videos WHERE course_id=?", (cid,), one=True)
     if request.method == "GET":
-        return jsonify(json.loads(row["content"]) if row else {"ready": False, "voices": TTS_VOICES})
-    force = bool((request.json or {}).get("force"))
-    if row and not force:
+        data = json.loads(row["content"]) if row else {"ready": False}
+        data["voices"] = TTS_VOICES
+        data["default_voice"] = DEFAULT_TTS_VOICE
+        return jsonify(data)
+
+    body = request.json or {}
+    force = bool(body.get("force"))
+    focus = str(body.get("focus") or "").strip()[:160]
+    if row and not force and not focus:
         data = json.loads(row["content"])
         data["voices"] = TTS_VOICES
+        data["default_voice"] = DEFAULT_TTS_VOICE
         return jsonify(data)
-    if over_limit("video"):
+    if over_limit("quiz"):
         return too_many()
 
     c = q("SELECT * FROM courses WHERE id=?", (cid,), one=True)
@@ -2345,72 +2284,80 @@ def course_video(cid):
     board_label, board_guide = board_info(c["board"] if "board" in c.keys() else "general")
     outline = json.loads(c["outline"])
     lesson_titles = [l["title"] for u in outline["units"] for l in u["lessons"]]
-    chunks = retrieve(cid, f"{c['topic']} {' '.join(lesson_titles[:8])}", k=8)
+    query = focus or " ".join(lesson_titles[:8])
+    chunks = retrieve(cid, f"{c['topic']} {query}", k=8)
+    scene_count = 8 if is_pro() else 6
 
     try:
-        raw = ask_json(
-            "You are an educational video scriptwriter and visual designer creating a crisp 6-to-8 scene animated explainer video. "
-            "Base every fact strictly on the provided study material, and match vocabulary and depth to the learner's school year and board.",
+        data = ask_json(
+            "You are an educational video director turning study notes into a crisp, engaging animated explainer video. "
+            "Ground every fact in the provided study material, and strictly match the learner's school year and curriculum board.",
             f"Course: {outline['title']}\nSchool year: {year_label} | Board: {board_label}\n"
             f"Depth guidelines: {year_guide} {board_guide}\n"
-            f"Topics: {', '.join(lesson_titles)}\n\nMaterial:\n{context_block(chunks)}\n\n"
-            'Return JSON: {"title": str, "scenes": [...]}. Create 6 to 8 scenes that teach the entire topic clearly from start to finish.\n'
-            "Mix these 4 visual layouts across the scenes (use plain text — no raw LaTeX backslashes so canvas renders cleanly, e.g. use ->, CO2, x^2):\n"
-            '1) {"layout":"intro","heading":str,"subtitle":str,"bullets":[3 short lines],"narration":str (20-35 spoken words),"caption":str (1 short sentence)}\n'
-            '2) {"layout":"diagram","heading":str,"inputs":[2-3 short labels],"core":str,"core_sub":str,"outputs":[1-3 short labels],"narration":str,"caption":str}\n'
-            '3) {"layout":"formula","heading":str,"formula":str (key rule, equation, or definition),"tip":str (quick exam/memory tip),"narration":str,"caption":str}\n'
-            '4) {"layout":"compare","heading":str,"left_title":str,"left_items":[3 short points],"right_title":str,"right_items":[3 short points],"narration":str,"caption":str}\n'
-            "Always start with an 'intro' scene and include at least one 'diagram' and one 'formula' scene.",
-            max_tokens=4200,
+            f"Focus request: {focus or 'full course overview'}\nTopics: {', '.join(lesson_titles)}\n\n"
+            f"Material:\n{context_block(chunks)}\n\n"
+            f"Create a {scene_count}-scene animated explainer video storyboard as JSON:\n"
+            '{"title": str, "subtitle": str, "scenes": ['
+            '{"layout": "title"|"bullets"|"diagram"|"formula"|"compare"|"summary", '
+            '"badge": str (short uppercase tag, <= 24 chars), '
+            '"heading": str (<= 52 chars), '
+            '"subtitle": str (optional <= 85 chars), '
+            '"bullets": [str, ...] (2-4 crisp points, <= 78 chars each, for title/bullets/summary), '
+            '"diagram": {"inputs": [2-3 short labels], "core": str (short center process), "outputs": [2-3 short labels]} (required when layout=="diagram"), '
+            '"formula": str (key equation or rule, <= 72 chars, when layout=="formula"), '
+            '"tip": str (memorable exam tip or analogy, <= 95 chars), '
+            '"compare": {"left_title": str, "left": [2-3 short points], "right_title": str, "right": [2-3 short points]} (required when layout=="compare"), '
+            '"caption": str (1 clear subtitle sentence <= 95 chars shown at bottom), '
+            '"narration": str (warm, clear spoken voiceover 20-35 words in plain spoken English with no markdown or symbols), '
+            '"duration": number (6 to 10 seconds)'
+            ']}\n'
+            "Rules: Scene 1 MUST use layout 'title'. Include at least one 'diagram' scene and one 'formula' or 'compare' scene. "
+            "Final scene MUST use layout 'summary'. Keep all on-screen text short and readable at 720p.",
+            max_tokens=4500,
         )
-        data = _normalize_video(raw, outline["title"], year_label)
-        if not data["scenes"]:
-            raise ValueError("Could not generate video scenes. Please try again.")
-        q(
-            "INSERT INTO videos(course_id,content,updated) VALUES (?,?,?) "
-            "ON CONFLICT(course_id) DO UPDATE SET content=excluded.content, updated=excluded.updated",
-            (cid, json.dumps(data), datetime.datetime.utcnow().isoformat()),
-            commit=True,
-        )
+        scenes = [s for s in (data.get("scenes") or []) if isinstance(s, dict) and s.get("heading")]
+        if not scenes:
+            raise ValueError("Could not generate video scenes. Try again.")
+        data["scenes"] = scenes
+        data["ready"] = True
+        data["title"] = data.get("title") or outline["title"]
+        data["subtitle"] = data.get("subtitle") or f"{year_label} · {c['level']}"
+        if not focus:
+            q(
+                "INSERT INTO videos(course_id,content,updated) VALUES (?,?,?) "
+                "ON CONFLICT(course_id) DO UPDATE SET content=excluded.content, updated=excluded.updated",
+                (cid, json.dumps(data), datetime.datetime.utcnow().isoformat()),
+                commit=True,
+            )
         data["voices"] = TTS_VOICES
+        data["default_voice"] = DEFAULT_TTS_VOICE
         return jsonify(data)
     except Exception as e:
         return jsonify(error=str(e)), 500
 
 
-async def _synth_edge_tts(text, voice, rate_str):
-    import edge_tts
-    comm = edge_tts.Communicate(text, voice=voice, rate=rate_str)
-    buf = bytearray()
-    async for chunk in comm.stream():
-        if chunk.get("type") == "audio":
-            buf.extend(chunk["data"])
-    return bytes(buf)
-
-
-@app.route("/api/courses/<int:cid>/video/tts", methods=["POST"])
-def course_video_tts(cid):
-    """Synthesize natural neural voiceover MP3 for a video scene using free edge-tts."""
+@app.route("/api/courses/<int:cid>/tts", methods=["POST"])
+def course_tts(cid):
+    """Synthesize neural MP3 voiceover for an explainer video scene."""
     d = request.json or {}
-    text = str(d.get("text") or "").strip()[:600]
-    voice = str(d.get("voice") or "en-US-AriaNeural").strip()
-    if voice not in TTS_VOICES:
-        voice = "en-US-AriaNeural"
+    text = re.sub(r"\s+", " ", str(d.get("text") or "")).strip()[:700]
     if not text:
-        return jsonify(error="No narration text provided."), 400
+        return jsonify(error="No text to narrate."), 400
+    voice = str(d.get("voice") or DEFAULT_TTS_VOICE).strip()
+    if voice not in TTS_VOICES:
+        voice = DEFAULT_TTS_VOICE
     try:
-        speed = max(0.75, min(1.35, float(d.get("speed", 1.0))))
-    except Exception:
-        speed = 1.0
-    pct = int(round((speed - 1.0) * 100))
-    rate_str = f"{pct:+d}%"
-    try:
-        mp3_bytes = asyncio.run(_synth_edge_tts(text, voice, rate_str))
-        if not mp3_bytes:
+        audio_bytes = _synthesize_tts_mp3(text, voice)
+        if not audio_bytes:
             raise RuntimeError("Empty audio returned")
-        return Response(mp3_bytes, mimetype="audio/mpeg", headers={"Cache-Control": "private, max-age=3600"})
+        return Response(
+            audio_bytes,
+            mimetype="audio/mpeg",
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
     except Exception as e:
-        return jsonify(error=f"Neural TTS unavailable: {e}"), 503
+        print("TTS failed:", e)
+        return jsonify(error="Neural voice is temporarily unavailable; falling back to browser voice."), 503
 
 
 @app.route("/api/courses/<int:cid>/share", methods=["POST"])

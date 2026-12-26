@@ -51,13 +51,13 @@ CREATE TABLE IF NOT EXISTS concepts(
   PRIMARY KEY(course_id, name)
 );
 
-CREATE TABLE IF NOT EXISTS flashcards(
+CREATE TABLE IF NOT EXISTS videos(
   course_id INT PRIMARY KEY,
   content TEXT,
   updated TEXT
 );
 
-CREATE TABLE IF NOT EXISTS videos(
+CREATE TABLE IF NOT EXISTS flashcards(
   course_id INT PRIMARY KEY,
   content TEXT,
   updated TEXT

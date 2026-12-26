@@ -73,6 +73,6 @@ Render's free tier resets local disk storage whenever the app sleeps or redeploy
 - **Admin One-Click Grant/Revoke**: Grant or revoke Pro for any user email directly inside `#/admin`.
 
 ## New in v13 (Animated Explainer Video Studio with Voiceover)
-- **Video Tab**: Turns any course's uploaded PDFs, PPTX, photos, or web notes into a 6–8 scene 720p HD animated explainer video (Title/Bullets, Animated Flow Diagrams, Key Formulas + Exam Tips, and Side-by-Side Comparisons).
-- **Synced Neural Voiceover (`edge-tts`)**: Choose from 5 free neural voices (US, Indian, and UK accents) via `POST /api/courses/<cid>/video/tts`, with automatic fallback to browser `speechSynthesis` when offline.
-- **Download Narrated `.webm` Video**: Mixes the 720p Canvas animation and neural voiceover audio directly in the browser via `AudioContext` + `MediaRecorder` at zero extra server cost.
+- **Video Tab**: Generates a 6-scene (Free) or 8-scene (Pro) 720p HD animated explainer storyboard directly from your uploaded PDFs, slides, photos, and notes (`GET/POST /api/courses/<cid>/video`).
+- **Neural Voiceover (`POST /api/courses/<cid>/tts`)**: Powered by `edge-tts` (free, no extra API key) with selectable voices (Aria, Guy, Neerja, Sonia) plus offline browser `speechSynthesis` fallback.
+- **Downloadable Narrated `.webm` Export**: Mixes the 720p Canvas animation and neural voiceover audio track in-browser using Web Audio + `MediaRecorder` at zero server RAM/CPU load.

@@ -76,3 +76,13 @@ Render's free tier resets local disk storage whenever the app sleeps or redeploy
 - **Video Tab**: Generates a 6-scene (Free) or 8-scene (Pro) 720p HD animated explainer storyboard directly from your uploaded PDFs, slides, photos, and notes (`GET/POST /api/courses/<cid>/video`).
 - **Neural Voiceover (`POST /api/courses/<cid>/tts`)**: Powered by `edge-tts` (free, no extra API key) with selectable voices (Aria, Guy, Neerja, Sonia) plus offline browser `speechSynthesis` fallback.
 - **Downloadable Narrated `.webm` Export**: Mixes the 720p Canvas animation and neural voiceover audio track in-browser using Web Audio + `MediaRecorder` at zero server RAM/CPU load.
+
+## New in v14 (Security, Stability & UX Hardening)
+- **Rate-Limited, Semaphore-Capped & Cached TTS**: `POST /api/courses/<cid>/tts` now enforces daily Free/Pro quotas (`40/day` Free, `300/day` Pro), caps concurrent synthesis (`MAX_CONCURRENT_TTS=2`), and caches recent audio in an in-memory LRU cache.
+- **Server-Authoritative XP & Anti-Replay**: `/api/courses/<cid>/result` computes XP, scores, and concept results directly from the server-side `exercise_sessions` record and deletes the session immediately to prevent DevTools tampering or replay exploits.
+- **Atomic Promo Redemption**: Single-query `UPDATE ... WHERE code=? AND uses < max_uses` eliminates concurrent double-redemption race conditions.
+- **CSRF Origin Verification**: Mutating `/api/*` requests reject mismatched `Origin` / `Referer` headers with `403`.
+- **PostgreSQL Connection Pool (`psycopg_pool`)**: Uses `ConnectionPool` with `check_connection` so Neon scale-to-zero dropped sockets heal automatically.
+- **iOS Safari MP4 + WebM Video Export**: Auto-detects `video/mp4` on Safari/iOS and `video/webm` on Chrome/Edge/Firefox.
+- **Zero-Refetch Tab Switching & Toast Notifications**: Switching course tabs no longer re-fetches `/api/courses/<id>` or loses scroll position, and intrusive `alert()` popups are replaced by non-blocking holographic toasts.
+- **Automated Test Suite (`tests/test_app.py`)**: Run `python -m unittest discover -s tests -v` before deploying.

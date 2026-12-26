@@ -9,6 +9,7 @@ Storage:
   - Otherwise falls back to local SQLite (learnit.db) with WAL + FTS5 search.
 """
 import asyncio
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import datetime
 import gzip
@@ -70,6 +71,10 @@ IS_PG = DATABASE_URL.startswith("postgresql://")
 if IS_PG:
     import psycopg
     from psycopg.rows import dict_row
+    try:
+        from psycopg_pool import ConnectionPool
+    except ImportError:
+        ConnectionPool = None
 
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", 25))
 MAX_SINGLE_PDF_MB = int(os.getenv("MAX_SINGLE_PDF_MB", 10))
@@ -221,25 +226,70 @@ def _sql(sql):
     return sql.replace("?", "%s") if IS_PG else sql
 
 
+_pg_pool = None
+_pg_pool_lock = threading.Lock()
+
+
+def _get_pg_pool():
+    global _pg_pool
+    if not (IS_PG and ConnectionPool is not None):
+        return None
+    if _pg_pool is None:
+        with _pg_pool_lock:
+            if _pg_pool is None:
+                kw = dict(row_factory=dict_row, prepare_threshold=None, connect_timeout=15)
+                if "sslmode=" not in DATABASE_URL:
+                    kw["sslmode"] = "require"
+                _pg_pool = ConnectionPool(
+                    DATABASE_URL,
+                    min_size=1,
+                    max_size=8,
+                    kwargs=kw,
+                    check=ConnectionPool.check_connection,
+                    open=True,
+                )
+    return _pg_pool
+
+
 def _close_thread_db():
     conn = getattr(_db_local, "conn", None)
     if conn is not None:
         try:
-            conn.close()
+            if getattr(_db_local, "from_pool", False) and _pg_pool is not None:
+                _pg_pool.putconn(conn)
+            else:
+                conn.close()
         except Exception:
-            pass
+            try:
+                conn.close()
+            except Exception:
+                pass
     _db_local.conn = None
+    _db_local.from_pool = False
+
+
+@app.teardown_appcontext
+def _teardown_db(_exc=None):
+    if IS_PG and getattr(_db_local, "from_pool", False):
+        _close_thread_db()
 
 
 def get_db():
     conn = getattr(_db_local, "conn", None)
     if IS_PG:
         if conn is None or getattr(conn, "closed", True):
-            kw = dict(row_factory=dict_row, prepare_threshold=None, connect_timeout=15)
-            if "sslmode=" not in DATABASE_URL:
-                kw["sslmode"] = "require"
-            conn = psycopg.connect(DATABASE_URL, **kw)
-            _db_local.conn = conn
+            pool = _get_pg_pool()
+            if pool is not None:
+                conn = pool.getconn()
+                _db_local.conn = conn
+                _db_local.from_pool = True
+            else:
+                kw = dict(row_factory=dict_row, prepare_threshold=None, connect_timeout=15)
+                if "sslmode=" not in DATABASE_URL:
+                    kw["sslmode"] = "require"
+                conn = psycopg.connect(DATABASE_URL, **kw)
+                _db_local.conn = conn
+                _db_local.from_pool = False
         return conn
 
     if conn is None or getattr(_db_local, "path", None) != DB_PATH:
@@ -341,7 +391,9 @@ LIMITS = {"course": int(os.getenv("LIMIT_COURSES_PER_DAY", 3)),
           "quiz": int(os.getenv("LIMIT_QUIZZES_PER_DAY", 15)),
           "chat": int(os.getenv("LIMIT_CHAT_PER_DAY", 60)),
           "source": int(os.getenv("LIMIT_SOURCES_PER_DAY", 10)),
-          "auth": int(os.getenv("LIMIT_AUTH_PER_DAY", 40))}
+          "tts": int(os.getenv("LIMIT_TTS_PER_DAY", 40)),
+          "tts": int(os.getenv("PRO_LIMIT_TTS_PER_DAY", 300)),
+              "auth": int(os.getenv("LIMIT_AUTH_PER_DAY", 40))}
 PRO_LIMITS = {"course": int(os.getenv("PRO_LIMIT_COURSES_PER_DAY", 20)),
               "lesson": int(os.getenv("PRO_LIMIT_LESSONS_PER_DAY", 200)),
               "quiz": int(os.getenv("PRO_LIMIT_QUIZZES_PER_DAY", 100)),
@@ -464,6 +516,14 @@ def _merge_guest_into_account(guest_uid, account_uid):
 def identify():
     if not request.path.startswith("/api"):
         return None
+    # CSRF protection: verify Origin / Referer on mutating API calls (Stripe webhook uses signature auth)
+    if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.path != "/api/billing/webhook":
+        origin = request.headers.get("Origin") or request.headers.get("Referer") or ""
+        if origin:
+            o_host = urlparse(origin).netloc.lower()
+            r_host = (request.host or "").lower()
+            if o_host and r_host and o_host != r_host:
+                return jsonify(error="Cross-origin request blocked."), 403
     g.account = None
     g.new_uid = False
     g.guest_uid = request.cookies.get("lid", "")
@@ -2021,13 +2081,46 @@ def regen_lesson(cid, unit, idx):
 
 @app.route("/api/courses/<int:cid>/result", methods=["POST"])
 def result(cid):
-    """Record answers: {unit, idx, results:[{concept, correct}], xp, kind:'lesson'|'quiz'}"""
-    d = request.json
+    """Record answers server-authoritatively using exercise_sessions sid (anti-cheat & anti-replay)."""
+    d = request.json or {}
     today = datetime.date.today()
     conn = get_db()
     best_fn = "GREATEST" if IS_PG else "MAX"
     sr_days = (1, 3, 7, 14, 30)
-    for r in d.get("results", []):
+
+    sid = str(d.get("sid") or "").strip()
+    verified_results = None
+    verified_score = None
+    verified_xp = None
+
+    if sid:
+        srow = conn.execute(
+            _sql("SELECT data FROM exercise_sessions WHERE sid=? AND course_id=? AND uid=?"),
+            (sid, cid, g.uid),
+        ).fetchone()
+        if not srow:
+            return jsonify(error="Session already submitted or expired."), 409
+        sess = json.loads(srow["data"])
+        exercises = sess.get("exercises") or []
+        saved = sess.get("answers") or {}
+        verified_results = []
+        correct_first = 0
+        retry_hits = 0
+        for i, ex in enumerate(exercises):
+            rec = saved.get(str(i)) or {}
+            ok = bool(rec.get("ok"))
+            verified_results.append({"concept": ex.get("concept") or "general", "correct": ok})
+            if ok:
+                correct_first += 1
+            elif rec.get("retry_ok"):
+                retry_hits += 1
+        verified_score = round(100 * correct_first / max(1, len(exercises)))
+        verified_xp = correct_first * 10 + retry_hits * 5 + 10
+        # Consume session atomically so it can never be replayed for infinite XP
+        conn.execute(_sql("DELETE FROM exercise_sessions WHERE sid=?"), (sid,))
+
+    res_items = verified_results if verified_results is not None else (d.get("results") or [])[:30]
+    for r in res_items:
         name = str(r.get("concept") or "general")[:80]
         ok = bool(r.get("correct"))
         cur_row = conn.execute(
@@ -2047,8 +2140,16 @@ def result(cid):
             ),
             (cid, name, today.isoformat(), next_stage, next_due),
         )
+
+    earned_xp = verified_xp if verified_xp is not None else max(0, min(int(d.get("xp", 0)), 100))
     if d.get("kind") == "lesson":
-        pct = int(d.get("score", 0))
+        pct = verified_score if verified_score is not None else max(0, min(int(d.get("score", 0)), 100))
+        prev = conn.execute(
+            _sql("SELECT best FROM lessons WHERE course_id=? AND unit=? AND idx=?"),
+            (cid, d["unit"], d["idx"]),
+        ).fetchone()
+        if verified_xp is not None and prev and (prev["best"] or 0) > 0 and pct > (prev["best"] or 0):
+            earned_xp += 20
         conn.execute(
             _sql("INSERT INTO lessons(course_id,unit,idx,content) VALUES (?,?,?,'{}') ON CONFLICT DO NOTHING"),
             (cid, d["unit"], d["idx"]),
@@ -2057,6 +2158,7 @@ def result(cid):
             _sql(f"UPDATE lessons SET completed=1, best={best_fn}(best, ?) WHERE course_id=? AND unit=? AND idx=?"),
             (pct, cid, d["unit"], d["idx"]),
         )
+
     s = conn.execute(_sql("SELECT * FROM users WHERE uid=?"), (g.uid,)).fetchone()
     streak = s["streak"]
     if s["last_day"] != today.isoformat():
@@ -2064,10 +2166,10 @@ def result(cid):
         streak = streak + 1 if s["last_day"] == yday else 1
     conn.execute(
         _sql("UPDATE users SET xp=xp+?, streak=?, last_day=? WHERE uid=?"),
-        (max(0, min(int(d.get("xp", 0)), 300)), streak, today.isoformat(), g.uid),
+        (max(0, min(earned_xp, 300)), streak, today.isoformat(), g.uid),
     )
     conn.commit()
-    return jsonify(ok=True, streak=streak)
+    return jsonify(ok=True, streak=streak, xp=earned_xp, score=verified_score)
 
 
 @app.route("/api/courses/<int:cid>/quiz", methods=["POST"])
@@ -2243,8 +2345,21 @@ def course_flashcards(cid):
 
 
 
+TTS_SEMAPHORE = threading.Semaphore(int(os.getenv("MAX_CONCURRENT_TTS", 2)))
+_tts_cache = OrderedDict()
+_tts_cache_lock = threading.Lock()
+MAX_TTS_CACHE = 64
+
+
 def _synthesize_tts_mp3(text, voice):
-    """Generate natural neural MP3 narration using edge-tts (free, no API key required)."""
+    """Generate natural neural MP3 narration using edge-tts with concurrency cap & in-memory LRU cache."""
+    cache_key = (voice, text)
+    with _tts_cache_lock:
+        hit = _tts_cache.get(cache_key)
+        if hit is not None:
+            _tts_cache.move_to_end(cache_key)
+            return hit
+
     import edge_tts
 
     async def _run():
@@ -2255,7 +2370,16 @@ def _synthesize_tts_mp3(text, voice):
                 buf.extend(chunk["data"])
         return bytes(buf)
 
-    return asyncio.run(_run())
+    with TTS_SEMAPHORE:
+        audio = asyncio.run(_run())
+
+    if audio:
+        with _tts_cache_lock:
+            _tts_cache[cache_key] = audio
+            _tts_cache.move_to_end(cache_key)
+            while len(_tts_cache) > MAX_TTS_CACHE:
+                _tts_cache.popitem(last=False)
+    return audio
 
 
 @app.route("/api/courses/<int:cid>/video", methods=["GET", "POST"])
@@ -2338,7 +2462,9 @@ def course_video(cid):
 
 @app.route("/api/courses/<int:cid>/tts", methods=["POST"])
 def course_tts(cid):
-    """Synthesize neural MP3 voiceover for an explainer video scene."""
+    """Synthesize neural MP3 voiceover for an explainer video scene (rate-limited)."""
+    if over_limit("tts"):
+        return too_many()
     d = request.json or {}
     text = re.sub(r"\s+", " ", str(d.get("text") or "")).strip()[:700]
     if not text:
@@ -2478,11 +2604,20 @@ def check_answer(cid):
     response = d.get("response")
     ok = _grade_exercise(ex, response)
 
+    answers = sess.setdefault("answers", {})
+    key = str(qidx)
     if sess.get("exam"):
         # Record answer without revealing correctness until exam ends
-        sess.setdefault("answers", {})[str(qidx)] = {"response": response, "ok": ok}
+        answers[key] = {"response": response, "ok": ok}
         q("UPDATE exercise_sessions SET data=? WHERE sid=?", (json.dumps(sess), sid), commit=True)
         return jsonify(saved=True)
+
+    # Track first-try and retry results authoritatively on the server for anti-cheat XP/scoring
+    if key not in answers:
+        answers[key] = {"ok": ok, "retry_ok": False}
+    elif ok:
+        answers[key]["retry_ok"] = True
+    q("UPDATE exercise_sessions SET data=? WHERE sid=?", (json.dumps(sess), sid), commit=True)
 
     return jsonify(
         ok=ok,
@@ -2526,7 +2661,8 @@ def exam_finish(cid):
             })
     score = round(100 * correct_first / max(1, len(exercises)))
     xp = correct_first * 10 + 10
-    q("DELETE FROM exercise_sessions WHERE sid=?", (sid,), commit=True)
+    sess["exam_finished"] = True
+    q("UPDATE exercise_sessions SET data=? WHERE sid=?", (json.dumps(sess), sid), commit=True)
     return jsonify(score=score, correct_first=correct_first, xp=xp, results=results, missed=missed)
 
 
@@ -2629,10 +2765,16 @@ def billing_redeem():
     code = str((request.json or {}).get("code", "")).strip().upper()
     if not code or len(code) > 40:
         return jsonify(error="Enter a valid Pro access code."), 400
-    promo = q("SELECT * FROM promo_codes WHERE code=?", (code,), one=True)
-    if not promo or (promo["uses"] or 0) >= (promo["max_uses"] or 1):
+    conn = get_db()
+    cur = conn.execute(
+        _sql("UPDATE promo_codes SET uses=uses+1 WHERE code=? AND COALESCE(uses,0) < COALESCE(max_uses,1)"),
+        (code,),
+    )
+    if cur.rowcount != 1:
+        conn.rollback()
         return jsonify(error="That access code is invalid or has already been used."), 404
-    q("UPDATE promo_codes SET uses=uses+1 WHERE code=?", (code,), commit=True)
+    promo = conn.execute(_sql("SELECT days FROM promo_codes WHERE code=?"), (code,)).fetchone()
+    conn.commit()
     until = _grant_pro_days(g.uid, int(promo["days"] or 30))
     return jsonify(ok=True, plan="pro", plan_until=until)
 

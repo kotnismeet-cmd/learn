@@ -2598,8 +2598,8 @@ def admin_overview():
         "model": MODEL,
     }
     usage_rows = q(
-        "SELECT kind, SUM(n) AS total FROM usage WHERE day=? AND k NOT LIKE 'ip:%' GROUP BY kind",
-        (today,),
+        "SELECT kind, SUM(n) AS total FROM usage WHERE day=? AND k NOT LIKE ? GROUP BY kind",
+        (today, "ip:%"),
     )
     usage_today = {r["kind"]: int(r["total"] or 0) for r in usage_rows}
     reports = [

@@ -406,7 +406,7 @@ if ($("#adminBtn")) $("#adminBtn").onclick = () => { location.hash = "#/admin"; 
 
 async function route() {
   stopSpeech();
-  stopVideoPlayer();
+  stopVideoStudio();
   await refreshAuth();
   flushQueuedResults().catch(() => {});
   refreshStats().catch(() => {});
@@ -681,7 +681,7 @@ async function showCourse(id) {
     } catch (err) { alert(err.message); }
     finally { b.disabled = false; b.textContent = "Share course"; }
   };
-  app.querySelectorAll(".tab").forEach(b => { b.classList.toggle("on", b.dataset.t === tab); b.onclick = () => { stopVideoPlayer(); tab = b.dataset.t; showCourse(id); }; });
+  app.querySelectorAll(".tab").forEach(b => { b.classList.toggle("on", b.dataset.t === tab); b.onclick = () => { stopVideoStudio(); tab = b.dataset.t; showCourse(id); }; });
   ({ path: renderPath, revise: renderRevise, quiz: renderQuizTab, cards: renderCardsTab, video: renderVideoTab, mastery: renderMastery, sources: renderSources })[tab]();
 }
 
@@ -853,59 +853,53 @@ async function renderCardsTab() {
 }
 
 
-/* ------------------------------------------------------------------ Animated Explainer Video Studio */
+/* ------------------------------------------------------------------ Animated Explainer Video Studio (720p HD + Voice + .webm export) */
 let vidState = {
-  cid: null, data: null, voices: null,
-  voice: localStorage.getItem("learnit_vid_voice") || "en-US-AriaNeural",
+  cid: null,
+  data: null,
+  idx: 0,
+  playing: false,
+  recording: false,
+  voiceMode: "neural",
+  voiceId: "en-US-AriaNeural",
   speed: 1.0,
-  playing: false, exporting: false,
-  sceneIdx: 0, sceneElapsed: 0, lastTs: 0, raf: null,
-  audioEl: null, audioCache: new Map(),
+  raf: null,
+  sceneStart: 0,
+  sceneDur: 7000,
+  audioEl: null,
+  audioCache: {},
 };
 
-function stopVideoPlayer() {
+function stopVideoStudio() {
   vidState.playing = false;
+  vidState.recording = false;
   if (vidState.raf) { cancelAnimationFrame(vidState.raf); vidState.raf = null; }
-  if (vidState.audioEl) { try { vidState.audioEl.pause(); } catch {} vidState.audioEl = null; }
+  if (vidState.audioEl) {
+    try { vidState.audioEl.pause(); vidState.audioEl.src = ""; } catch {}
+    vidState.audioEl = null;
+  }
   stopSpeech();
 }
 
-async function fetchSceneAudioBlob(cid, text, voice, speed) {
-  if (voice === "browser") return null;
-  const key = `${cid}|${voice}|${speed}|${text}`;
-  if (vidState.audioCache.has(key)) return vidState.audioCache.get(key);
-  try {
-    const r = await fetch(`/api/courses/${cid}/video/tts`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, voice, speed }),
-    });
-    if (!r.ok) return null;
-    const blob = await r.blob();
-    vidState.audioCache.set(key, blob);
-    return blob;
-  } catch { return null; }
-}
-
-function wrapCanvasLines(ctx, text, maxW, maxLines = 4) {
+function wrapCanvasText(ctx, text, maxW, maxLines = 3) {
   const words = String(text || "").split(/\s+/).filter(Boolean);
   const lines = [];
-  let line = "";
+  let cur = "";
   for (const w of words) {
-    const test = line ? line + " " + w : w;
-    if (ctx.measureText(test).width > maxW && line) {
-      lines.push(line);
-      line = w;
+    const test = cur ? cur + " " + w : w;
+    if (ctx.measureText(test).width > maxW && cur) {
+      lines.push(cur);
+      cur = w;
       if (lines.length >= maxLines - 1) break;
     } else {
-      line = test;
+      cur = test;
     }
   }
-  if (line) lines.push(line);
+  if (cur) lines.push(cur);
   return lines.slice(0, maxLines);
 }
 
-function roundRectPath(ctx, x, y, w, h, r) {
+function drawRoundedRect(ctx, x, y, w, h, r) {
   ctx.beginPath();
   ctx.moveTo(x + r, y);
   ctx.arcTo(x + w, y, x + w, y + h, r);
@@ -915,543 +909,526 @@ function roundRectPath(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-function drawExplainerFrame(ctx, data, sceneIdx, st) {
+function renderVideoFrame(ctx, data, sceneIdx, st) {
   const W = 1280, H = 720;
   const scenes = data.scenes || [];
-  const sc = scenes[sceneIdx] || { layout: "intro", heading: data.title || "LearnIt", bullets: [], caption: "" };
-  const easeOut = t => { const c = Math.max(0, Math.min(1, t)); return 1 - Math.pow(1 - c, 3); };
+  const sc = scenes[sceneIdx] || scenes[0];
+  if (!sc) return;
+  const ease = t => 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
 
-  // Background deep space + cyber grid + ambient plasma blobs
+  // 1. Cyber-space background + ambient glows + grid
   ctx.fillStyle = "#030612";
   ctx.fillRect(0, 0, W, H);
-
-  const g1 = ctx.createRadialGradient(180, 120, 10, 180, 120, 420);
+  const g1 = ctx.createRadialGradient(180, 120, 20, 180, 120, 420);
   g1.addColorStop(0, "rgba(124,92,255,0.28)");
-  g1.addColorStop(1, "rgba(124,92,255,0)");
+  g1.addColorStop(1, "rgba(3,6,18,0)");
   ctx.fillStyle = g1; ctx.fillRect(0, 0, W, H);
 
-  const g2 = ctx.createRadialGradient(1100, 580, 10, 1100, 580, 440);
-  g2.addColorStop(0, "rgba(0,245,212,0.22)");
-  g2.addColorStop(1, "rgba(0,245,212,0)");
+  const g2 = ctx.createRadialGradient(1100, 560, 20, 1100, 560, 440);
+  g2.addColorStop(0, "rgba(0,245,212,0.24)");
+  g2.addColorStop(1, "rgba(3,6,18,0)");
   ctx.fillStyle = g2; ctx.fillRect(0, 0, W, H);
 
-  ctx.strokeStyle = "rgba(56,189,248,0.065)";
+  ctx.strokeStyle = "rgba(56,189,248,0.06)";
   ctx.lineWidth = 1;
-  for (let x = 0; x <= W; x += 48) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
-  for (let y = 0; y <= H; y += 48) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+  for (let x = 0; x < W; x += 48) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = 0; y < H; y += 48) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
 
-  // Top HUD pills
-  roundRectPath(ctx, 40, 26, 290, 38, 19);
+  // 2. Top HUD pills
+  drawRoundedRect(ctx, 40, 26, 285, 40, 20);
   ctx.fillStyle = "rgba(10,20,48,0.88)"; ctx.fill();
-  ctx.strokeStyle = "#00f5d4"; ctx.lineWidth = 1.8; ctx.stroke();
-  ctx.fillStyle = "#00f5d4"; ctx.beginPath(); ctx.arc(62, 45, 5.5, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = "#eef5ff"; ctx.font = "700 15px 'JetBrains Mono', monospace";
-  ctx.fillText("LEARNIT // EXPLAINER", 80, 50);
+  ctx.strokeStyle = "#00f5d4"; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = "#00f5d4";
+  ctx.beginPath(); ctx.arc(64, 46, 6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#eef5ff"; ctx.font = "700 16px 'JetBrains Mono', monospace";
+  ctx.fillText("LEARNIT // EXPLAINER", 82, 52);
 
-  roundRectPath(ctx, W - 210, 26, 170, 38, 19);
+  drawRoundedRect(ctx, W - 210, 26, 170, 40, 20);
   ctx.fillStyle = "rgba(10,20,48,0.88)"; ctx.fill();
-  ctx.strokeStyle = "#7c5cff"; ctx.lineWidth = 1.8; ctx.stroke();
-  ctx.fillStyle = "#c084fc"; ctx.font = "700 15px 'JetBrains Mono', monospace";
-  ctx.fillText(`SCENE ${sceneIdx + 1} / ${scenes.length}`, W - 186, 50);
+  ctx.strokeStyle = "#7c5cff"; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = "#c084fc"; ctx.font = "700 16px 'JetBrains Mono', monospace";
+  ctx.fillText(`SCENE ${sceneIdx + 1} / ${scenes.length}`, W - 186, 52);
 
-  // Main scene content
-  if (sc.layout === "intro") {
-    const p = easeOut(st * 2.2);
-    const yOff = (1 - p) * 28;
-    roundRectPath(ctx, 100, 120 + yOff, W - 200, 445, 24);
-    ctx.fillStyle = "rgba(10,18,44,0.86)"; ctx.fill();
+  // 3. Scene Layout Renderer
+  const p = ease(st * 2.2);
+  const yOff = (1 - p) * 26;
+  const layout = sc.layout || "bullets";
+
+  if (layout === "title") {
+    drawRoundedRect(ctx, 100, 128 + yOff, W - 200, 420, 24);
+    ctx.fillStyle = "rgba(10,18,44,0.88)"; ctx.fill();
     ctx.strokeStyle = "#00f5d4"; ctx.lineWidth = 2; ctx.stroke();
 
-    ctx.fillStyle = "#00f5d4"; ctx.font = "700 16px 'JetBrains Mono', monospace";
-    ctx.fillText((data.badge || "LEARNIT EXPLAINER").toUpperCase(), 150, 172 + yOff);
+    ctx.fillStyle = "#00f5d4"; ctx.font = "700 17px 'JetBrains Mono', monospace";
+    ctx.fillText((sc.badge || data.subtitle || "STUDY EXPLAINER").toUpperCase().slice(0, 48), 150, 182 + yOff);
 
-    ctx.fillStyle = "#eef5ff"; ctx.font = "800 42px 'Sora', sans-serif";
-    const titleLines = wrapCanvasLines(ctx, sc.heading, W - 300, 2);
-    titleLines.forEach((ln, i) => ctx.fillText(ln, 150, 228 + i * 50 + yOff));
+    ctx.fillStyle = "#eef5ff"; ctx.font = "800 44px 'Sora', sans-serif";
+    const tLines = wrapCanvasText(ctx, sc.heading || data.title, W - 300, 2);
+    tLines.forEach((ln, i) => ctx.fillText(ln, 150, 242 + i * 54 + yOff));
 
-    let curY = 228 + titleLines.length * 50 + 8 + yOff;
-    if (sc.subtitle) {
-      ctx.fillStyle = "#94a4cc"; ctx.font = "500 22px 'DM Sans', sans-serif";
-      ctx.fillText(sc.subtitle.slice(0, 72), 150, curY);
-      curY += 46;
-    }
-    (sc.bullets || []).forEach((b, i) => {
-      const reveal = easeOut((st - (0.14 + i * 0.17)) * 4.5);
-      if (reveal <= 0) return;
-      ctx.save();
-      ctx.globalAlpha = reveal;
-      ctx.fillStyle = "#00f5d4"; ctx.beginPath(); ctx.arc(162, curY - 7, 5, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = "#e2eeff"; ctx.font = "600 23px 'DM Sans', sans-serif";
-      ctx.fillText(b.slice(0, 68), 182, curY);
-      ctx.restore();
-      curY += 46;
+    ctx.fillStyle = "#94a4cc"; ctx.font = "500 22px 'DM Sans', sans-serif";
+    ctx.fillText((sc.subtitle || data.subtitle || "").slice(0, 74), 150, 242 + tLines.length * 54 + 10 + yOff);
+
+    const bullets = (sc.bullets || []).slice(0, 3);
+    ctx.font = "600 22px 'DM Sans', sans-serif";
+    bullets.forEach((b, i) => {
+      if (st > 0.18 + i * 0.18) {
+        const by = 382 + i * 48 + yOff;
+        ctx.fillStyle = "#00f5d4";
+        ctx.beginPath(); ctx.arc(164, by - 7, 5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = "#dceeff";
+        ctx.fillText(String(b).slice(0, 76), 184, by);
+      }
     });
-  } else if (sc.layout === "diagram") {
+  } else if (layout === "diagram" && sc.diagram) {
     ctx.fillStyle = "#eef5ff"; ctx.font = "800 34px 'Sora', sans-serif";
-    ctx.fillText(sc.heading.slice(0, 48), 70, 120);
+    ctx.fillText((sc.heading || "").slice(0, 56), 70, 124);
 
-    const ins = sc.inputs || ["Input"];
-    const outs = sc.outputs || ["Output"];
-    const cols = ["#fbbf24", "#38bdf8", "#c084fc"];
-    const outCols = ["#34d399", "#00f5d4", "#60a5fa"];
-    const cx = W / 2, cy = 350;
+    const ins = (sc.diagram.inputs || ["Input 1", "Input 2"]).slice(0, 3);
+    const outs = (sc.diagram.outputs || ["Output 1", "Output 2"]).slice(0, 3);
+    const inCols = ["#fbbf24", "#38bdf8", "#c084fc"];
+    const outCols = ["#34d399", "#00f5d4", "#6d7cff"];
+    const cyMid = 348;
 
     ins.forEach((lbl, i) => {
-      const y = ins.length === 1 ? cy : 220 + (i * 260) / Math.max(1, ins.length - 1);
-      const col = cols[i % cols.length];
+      const cy = ins.length === 2 ? 275 + i * 146 : 220 + i * 128;
+      const col = inCols[i % inCols.length];
       ctx.strokeStyle = "rgba(80,115,175,0.65)"; ctx.lineWidth = 3;
-      ctx.beginPath(); ctx.moveTo(350, y); ctx.lineTo(cx - 125, cy); ctx.stroke();
-      const prog = (st * 1.5 + i * 0.18) % 1;
-      const ax = 350 + (cx - 125 - 350) * prog;
-      const ay = y + (cy - y) * prog;
-      ctx.fillStyle = col; ctx.beginPath(); ctx.arc(ax, ay, 7.5, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(350, cy); ctx.lineTo(520, cyMid); ctx.stroke();
+      const prog = (st * 1.45 + i * 0.2) % 1;
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(350 + 170 * prog, cy + (cyMid - cy) * prog, 7, 0, Math.PI * 2); ctx.fill();
 
-      roundRectPath(ctx, 80, y - 34, 270, 68, 16);
+      drawRoundedRect(ctx, 72, cy - 34, 278, 68, 16);
       ctx.fillStyle = "rgba(12,22,52,0.92)"; ctx.fill();
-      ctx.strokeStyle = col; ctx.lineWidth = 2.6; ctx.stroke();
-      ctx.fillStyle = "#eef5ff"; ctx.font = "700 21px 'DM Sans', sans-serif";
-      ctx.fillText(lbl.slice(0, 22), 106, y + 8);
+      ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.stroke();
+      ctx.fillStyle = "#eef5ff"; ctx.font = "700 20px 'DM Sans', sans-serif";
+      ctx.fillText(String(lbl).slice(0, 24), 94, cy + 7);
     });
-
-    const pulse = 6 * Math.sin(st * Math.PI * 4);
-    ctx.beginPath(); ctx.ellipse(cx, cy, 128 + pulse, 96 + pulse, 0, 0, Math.PI * 2);
-    ctx.fillStyle = "rgba(10,48,50,0.92)"; ctx.fill();
-    ctx.strokeStyle = "#00f5d4"; ctx.lineWidth = 3.5; ctx.stroke();
-    ctx.fillStyle = "#00f5d4"; ctx.font = "800 20px 'JetBrains Mono', monospace";
-    const coreW = ctx.measureText((sc.core || "CORE").slice(0, 18)).width;
-    ctx.fillText((sc.core || "CORE").slice(0, 18), cx - coreW / 2, cy - (sc.core_sub ? 6 : -6));
-    if (sc.core_sub) {
-      ctx.fillStyle = "#dbeafe"; ctx.font = "500 18px 'DM Sans', sans-serif";
-      const subW = ctx.measureText(sc.core_sub.slice(0, 22)).width;
-      ctx.fillText(sc.core_sub.slice(0, 22), cx - subW / 2, cy + 26);
-    }
 
     outs.forEach((lbl, i) => {
-      const y = outs.length === 1 ? cy : 250 + (i * 200) / Math.max(1, outs.length - 1);
+      const cy = outs.length === 2 ? 275 + i * 146 : 220 + i * 128;
       const col = outCols[i % outCols.length];
-      ctx.strokeStyle = "rgba(50,120,135,0.7)"; ctx.lineWidth = 3;
-      ctx.beginPath(); ctx.moveTo(cx + 125, cy); ctx.lineTo(930, y); ctx.stroke();
+      ctx.strokeStyle = "rgba(56,145,165,0.65)"; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(760, cyMid); ctx.lineTo(930, cy); ctx.stroke();
       if (st > 0.25) {
-        const prog = ((st - 0.25) * 1.6 + i * 0.2) % 1;
-        const ax = (cx + 125) + (930 - (cx + 125)) * prog;
-        const ay = cy + (y - cy) * prog;
-        ctx.fillStyle = col; ctx.beginPath(); ctx.arc(ax, ay, 7.5, 0, Math.PI * 2); ctx.fill();
+        const prog = ((st - 0.25) * 1.55 + i * 0.2) % 1;
+        ctx.fillStyle = col;
+        ctx.beginPath(); ctx.arc(760 + 170 * prog, cyMid + (cy - cyMid) * prog, 7, 0, Math.PI * 2); ctx.fill();
       }
-      roundRectPath(ctx, 930, y - 34, 270, 68, 16);
+      drawRoundedRect(ctx, 930, cy - 34, 278, 68, 16);
       ctx.fillStyle = "rgba(12,26,52,0.92)"; ctx.fill();
-      ctx.strokeStyle = col; ctx.lineWidth = 2.6; ctx.stroke();
-      ctx.fillStyle = "#eef5ff"; ctx.font = "700 21px 'DM Sans', sans-serif";
-      ctx.fillText(lbl.slice(0, 22), 954, y + 8);
+      ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.stroke();
+      ctx.fillStyle = "#eef5ff"; ctx.font = "700 20px 'DM Sans', sans-serif";
+      ctx.fillText(String(lbl).slice(0, 24), 952, cy + 7);
     });
-  } else if (sc.layout === "formula") {
-    ctx.fillStyle = "#eef5ff"; ctx.font = "800 34px 'Sora', sans-serif";
-    ctx.fillText(sc.heading.slice(0, 50), 70, 125);
 
-    const p = easeOut(st * 2.4);
-    roundRectPath(ctx, 90, 185, W - 180, 155, 22);
+    // Glowing core
+    const pulse = Math.sin(st * Math.PI * 4) * 6;
+    ctx.beginPath(); ctx.ellipse(640, cyMid, 124 + pulse, 92 + pulse, 0, 0, Math.PI * 2);
+    ctx.fillStyle = "rgba(10,48,48,0.94)"; ctx.fill();
+    ctx.strokeStyle = "#00f5d4"; ctx.lineWidth = 4; ctx.stroke();
+    ctx.fillStyle = "#00f5d4"; ctx.font = "800 18px 'JetBrains Mono', monospace";
+    const coreLines = wrapCanvasText(ctx, (sc.diagram.core || "CORE PROCESS").toUpperCase(), 210, 2);
+    coreLines.forEach((ln, i) => {
+      const tw = ctx.measureText(ln).width;
+      ctx.fillText(ln, 640 - tw / 2, cyMid - 4 + i * 26);
+    });
+  } else if (layout === "formula") {
+    ctx.fillStyle = "#eef5ff"; ctx.font = "800 34px 'Sora', sans-serif";
+    ctx.fillText((sc.heading || "Key Formula").slice(0, 56), 70, 124);
+
+    drawRoundedRect(ctx, 84, 178 + yOff, W - 168, 150, 22);
     ctx.fillStyle = "rgba(12,24,58,0.92)"; ctx.fill();
     ctx.strokeStyle = "#00f5d4"; ctx.lineWidth = 3; ctx.stroke();
-    ctx.save();
-    ctx.globalAlpha = p;
-    ctx.fillStyle = "#00f5d4"; ctx.font = "800 32px 'JetBrains Mono', monospace";
-    const fLines = wrapCanvasLines(ctx, sc.formula || "", W - 250, 2);
-    fLines.forEach((ln, i) => {
-      const fw = ctx.measureText(ln).width;
-      ctx.fillText(ln, (W - fw) / 2, 255 + i * 44 - (fLines.length - 1) * 18);
+    ctx.fillStyle = "#00f5d4"; ctx.font = "700 32px 'Sora', sans-serif";
+    const eqLines = wrapCanvasText(ctx, sc.formula || sc.subtitle || sc.heading, W - 240, 2);
+    eqLines.forEach((ln, i) => {
+      const tw = ctx.measureText(ln).width;
+      ctx.fillText(ln, (W - tw) / 2, 248 + i * 44 + yOff);
     });
-    ctx.restore();
 
-    const tipP = easeOut((st - 0.25) * 3.2);
-    if (tipP > 0 && sc.tip) {
-      ctx.save();
-      ctx.globalAlpha = tipP;
-      roundRectPath(ctx, 130, 385, W - 260, 150, 20);
+    if (st > 0.22 && (sc.tip || (sc.bullets && sc.bullets[0]))) {
+      drawRoundedRect(ctx, 110, 368, W - 220, 165, 20);
       ctx.fillStyle = "rgba(18,22,56,0.9)"; ctx.fill();
-      ctx.strokeStyle = "#7c5cff"; ctx.lineWidth = 2.2; ctx.stroke();
+      ctx.strokeStyle = "#7c5cff"; ctx.lineWidth = 2; ctx.stroke();
       ctx.fillStyle = "#c084fc"; ctx.font = "700 16px 'JetBrains Mono', monospace";
-      ctx.fillText("QUICK EXAM TIP", 170, 426);
+      ctx.fillText("EXAM TIP & TAKEAWAY", 148, 410);
       ctx.fillStyle = "#eef5ff"; ctx.font = "600 23px 'DM Sans', sans-serif";
-      const tLines = wrapCanvasLines(ctx, sc.tip, W - 340, 2);
-      tLines.forEach((ln, i) => ctx.fillText(ln, 170, 468 + i * 36));
-      ctx.restore();
+      const tipLines = wrapCanvasText(ctx, sc.tip || sc.bullets[0], W - 300, 2);
+      tipLines.forEach((ln, i) => ctx.fillText(ln, 148, 456 + i * 36));
     }
-  } else {
-    // compare layout
+  } else if (layout === "compare" && sc.compare) {
     ctx.fillStyle = "#eef5ff"; ctx.font = "800 34px 'Sora', sans-serif";
-    ctx.fillText(sc.heading.slice(0, 50), 70, 120);
+    ctx.fillText((sc.heading || "Comparison").slice(0, 56), 70, 124);
 
-    const drawCol = (x, title, items, col, delay) => {
-      const p = easeOut((st - delay) * 3.0);
-      if (p <= 0) return;
-      ctx.save(); ctx.globalAlpha = p;
-      roundRectPath(ctx, x, 165, 540, 390, 22);
-      ctx.fillStyle = "rgba(12,22,52,0.9)"; ctx.fill();
-      ctx.strokeStyle = col; ctx.lineWidth = 2.6; ctx.stroke();
-      ctx.fillStyle = col; ctx.font = "800 24px 'Sora', sans-serif";
-      ctx.fillText((title || "").slice(0, 28), x + 32, 218);
-      ctx.fillStyle = "#e2eeff"; ctx.font = "600 21px 'DM Sans', sans-serif";
-      let y = 272;
-      (items || []).forEach(it => {
-        const lns = wrapCanvasLines(ctx, "• " + it, 476, 2);
-        lns.forEach(ln => { ctx.fillText(ln, x + 32, y); y += 30; });
-        y += 16;
+    const cols = [
+      { x: 70, title: sc.compare.left_title || "Concept A", items: sc.compare.left || [], col: "#38bdf8" },
+      { x: 660, title: sc.compare.right_title || "Concept B", items: sc.compare.right || [], col: "#00f5d4" },
+    ];
+    cols.forEach((c, ci) => {
+      drawRoundedRect(ctx, c.x, 168 + yOff, 550, 385, 20);
+      ctx.fillStyle = "rgba(12,20,48,0.9)"; ctx.fill();
+      ctx.strokeStyle = c.col; ctx.lineWidth = 2.5; ctx.stroke();
+      ctx.fillStyle = c.col; ctx.font = "800 24px 'Sora', sans-serif";
+      ctx.fillText(String(c.title).slice(0, 28), c.x + 28, 218 + yOff);
+      ctx.fillStyle = "#e2eeff"; ctx.font = "600 20px 'DM Sans', sans-serif";
+      (c.items || []).slice(0, 4).forEach((it, ii) => {
+        if (st > 0.12 + (ii + ci * 0.5) * 0.14) {
+          const lines = wrapCanvasText(ctx, "• " + it, 490, 2);
+          lines.forEach((ln, li) => ctx.fillText(ln, c.x + 28, 272 + ii * 72 + li * 28 + yOff));
+        }
       });
-      ctx.restore();
-    };
-    drawCol(70, sc.left_title, sc.left_items, "#38bdf8", 0.02);
-    drawCol(670, sc.right_title, sc.right_items, "#00f5d4", 0.18);
+    });
+  } else {
+    // bullets / summary
+    ctx.fillStyle = "#00f5d4"; ctx.font = "700 15px 'JetBrains Mono', monospace";
+    ctx.fillText((sc.badge || (layout === "summary" ? "KEY RECAP" : "CONCEPT BREAKDOWN")).toUpperCase(), 76, 114);
+    ctx.fillStyle = "#eef5ff"; ctx.font = "800 36px 'Sora', sans-serif";
+    ctx.fillText((sc.heading || "").slice(0, 54), 76, 158);
+
+    const bullets = (sc.bullets || []).slice(0, 4);
+    bullets.forEach((b, i) => {
+      if (st > 0.12 + i * 0.16) {
+        const by = 196 + i * 86;
+        drawRoundedRect(ctx, 76, by, W - 152, 70, 16);
+        ctx.fillStyle = "rgba(12,22,52,0.88)"; ctx.fill();
+        ctx.strokeStyle = i % 2 === 0 ? "rgba(0,245,212,0.55)" : "rgba(124,92,255,0.55)";
+        ctx.lineWidth = 2; ctx.stroke();
+        ctx.fillStyle = "#00f5d4"; ctx.font = "700 19px 'JetBrains Mono', monospace";
+        ctx.fillText(String(i + 1).padStart(2, "0"), 102, by + 42);
+        ctx.fillStyle = "#eef5ff"; ctx.font = "600 22px 'DM Sans', sans-serif";
+        ctx.fillText(String(b).slice(0, 78), 148, by + 42);
+      }
+    });
   }
 
-  // Bottom caption bar
-  if (sc.caption) {
-    roundRectPath(ctx, 90, H - 104, W - 180, 58, 15);
-    ctx.fillStyle = "rgba(6,13,34,0.92)"; ctx.fill();
-    ctx.strokeStyle = "rgba(56,189,248,0.65)"; ctx.lineWidth = 1.6; ctx.stroke();
-    ctx.fillStyle = "#eef5ff"; ctx.font = "600 20px 'DM Sans', sans-serif";
-    const cap = sc.caption.slice(0, 88);
-    const cw = ctx.measureText(cap).width;
-    ctx.fillText(cap, Math.max(110, (W - cw) / 2), H - 68);
-  }
+  // 4. Bottom caption bar
+  drawRoundedRect(ctx, 90, H - 102, W - 180, 58, 14);
+  ctx.fillStyle = "rgba(7,13,34,0.92)"; ctx.fill();
+  ctx.strokeStyle = "rgba(56,189,248,0.65)"; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = "#eef5ff"; ctx.font = "600 21px 'DM Sans', sans-serif";
+  const cap = String(sc.caption || sc.narration || "").slice(0, 96);
+  const capW = ctx.measureText(cap).width;
+  ctx.fillText(cap, Math.max(112, (W - capW) / 2), H - 66);
 
-  // Overall progress bar
-  const totalProg = (sceneIdx + Math.max(0, Math.min(1, st))) / Math.max(1, scenes.length);
-  roundRectPath(ctx, 40, H - 26, W - 80, 10, 5);
+  // 5. Overall timeline progress bar
+  const totalProg = (sceneIdx + Math.min(1, st)) / Math.max(1, scenes.length);
+  drawRoundedRect(ctx, 40, H - 24, W - 80, 10, 5);
   ctx.fillStyle = "rgba(25,38,74,0.9)"; ctx.fill();
-  const bw = Math.max(8, (W - 80) * totalProg);
-  roundRectPath(ctx, 40, H - 26, bw, 10, 5);
-  ctx.fillStyle = "#00f5d4"; ctx.fill();
+  if (totalProg > 0.01) {
+    drawRoundedRect(ctx, 40, H - 24, Math.max(12, (W - 80) * totalProg), 10, 5);
+    const pg = ctx.createLinearGradient(40, 0, W - 40, 0);
+    pg.addColorStop(0, "#7c5cff"); pg.addColorStop(1, "#00f5d4");
+    ctx.fillStyle = pg; ctx.fill();
+  }
+}
+
+async function fetchSceneAudioBlob(cid, text, voice) {
+  const key = `${cid}:${voice}:${text}`;
+  if (vidState.audioCache[key]) return vidState.audioCache[key];
+  const r = await fetch(API + `/courses/${cid}/tts`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text, voice }),
+  });
+  if (!r.ok) throw new Error("Neural voice unavailable");
+  const blob = await r.blob();
+  vidState.audioCache[key] = blob;
+  return blob;
 }
 
 async function renderVideoTab() {
-  stopVideoPlayer();
+  stopVideoStudio();
   const tb = $("#tabBody");
   if (vidState.cid !== course.id) {
-    vidState.cid = course.id;
-    vidState.data = null;
-    vidState.sceneIdx = 0;
-    vidState.sceneElapsed = 0;
-    vidState.audioCache.clear();
+    vidState = { ...vidState, cid: course.id, data: null, idx: 0, audioCache: {} };
   }
   if (!vidState.data) {
-    tb.innerHTML = `<div class="card"><p class="small"><span class="spin"></span>Loading video explainer…</p></div>`;
+    tb.innerHTML = `<div class="card"><p class="small"><span class="spin"></span>Loading Explainer Video Studio…</p></div>`;
     try {
       const existing = await api(`/courses/${course.id}/video`);
-      if (existing && existing.voices) vidState.voices = existing.voices;
-      if (existing && existing.ready) {
-        vidState.data = existing;
-        cacheSet("video_" + course.id, existing);
-      }
+      if (existing && existing.ready) { vidState.data = existing; cacheSet("video_" + course.id, existing); }
     } catch {
-      const cachedV = await cacheGet("video_" + course.id);
-      if (cachedV && cachedV.ready) vidState.data = cachedV;
+      const cached = await cacheGet("video_" + course.id);
+      if (cached && cached.ready) vidState.data = cached;
     }
   }
   if (!vidState.data) {
-    tb.innerHTML = `<div class="card"><h3>Animated Explainer Video</h3>
-      <p class="small">Turn your study material into a 720p HD animated explainer video with diagrams, formulas, synced neural voiceover, and one-click <b>.webm</b> video download.</p>
-      <p><button class="btn" id="genVid">Generate explainer video</button></p></div>`;
+    tb.innerHTML = `<div class="card">
+      <h3>🎬 Animated Explainer Video Studio</h3>
+      <p class="small">Turn your uploaded PDFs, slides, photos, and notes into a 720p HD animated explainer video with neural voiceover, diagrams, captions, and downloadable <code>.webm</code> export.</p>
+      <label>Focus topic (optional)</label>
+      <input type="text" id="vidFocus" placeholder="Leave blank for full course, or e.g. 'Chapter 2 formulas'">
+      <p><button class="btn" id="genVid">Generate Explainer Video</button></p>
+    </div>`;
     $("#genVid").onclick = async e => {
-      e.target.disabled = true; e.target.innerHTML = '<span class="spin"></span>Writing storyboard &amp; animated diagrams…';
+      e.target.disabled = true; e.target.innerHTML = '<span class="spin"></span>Directing scenes &amp; voiceover script…';
       try {
-        const res = await post(`/courses/${course.id}/video`, {});
-        vidState.data = res;
-        if (res.voices) vidState.voices = res.voices;
-        vidState.sceneIdx = 0; vidState.sceneElapsed = 0;
-        cacheSet("video_" + course.id, res);
+        const d = await post(`/courses/${course.id}/video`, { focus: $("#vidFocus").value.trim() });
+        vidState.data = d; vidState.idx = 0;
+        cacheSet("video_" + course.id, d);
         renderVideoTab();
       } catch (err) {
-        if (err.upgrade_required) openProModal(err.message); else alert(err.message);
+        if (err.upgrade_required) openProModal(err.message);
+        else alert(err.message);
         renderVideoTab();
       }
     };
     return;
   }
 
-  const scenes = vidState.data.scenes || [];
-  const voices = vidState.voices || {
-    "en-US-AriaNeural": "Aria (US Female)",
-    "en-US-GuyNeural": "Guy (US Male)",
-    "en-IN-NeerjaNeural": "Neerja (India Female)",
-    "en-IN-PrabhatNeural": "Prabhat (India Male)",
-    "en-GB-SoniaNeural": "Sonia (UK Female)",
-  };
-  const voiceOpts = Object.entries(voices)
-    .map(([k, v]) => `<option value="${esc(k)}" ${vidState.voice === k ? "selected" : ""}>${esc(v)}</option>`)
-    .join("") + `<option value="browser" ${vidState.voice === "browser" ? "selected" : ""}>Browser Voice (Offline)</option>`;
+  const data = vidState.data;
+  const scenes = data.scenes || [];
+  const voices = data.voices || { "en-US-AriaNeural": "Aria (US · Friendly)" };
+  if (!voices[vidState.voiceId]) vidState.voiceId = data.default_voice || Object.keys(voices)[0];
 
   tb.innerHTML = `
-    <div class="row" style="justify-content:space-between;margin-bottom:8px">
-      <div><b>${esc(vidState.data.title || course.outline.title)}</b> <span class="small">· ${scenes.length} animated scenes · 720p HD</span></div>
-      <div class="row">
-        <button class="btn blue" id="vidExport" type="button" style="padding:8px 14px;font-size:13px">⬇ Download Video (.webm)</button>
-        <button class="btn ghost" id="vidRegen" type="button" style="padding:8px 14px;font-size:13px">Regenerate</button>
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <div><h3 style="margin:0">${esc(data.title)}</h3><div class="small">${scenes.length} animated scenes · 720p HD · Voiceover synced</div></div>
+        <button class="btn ghost" id="regenVid" style="padding:7px 14px;font-size:13px">Regenerate</button>
       </div>
-    </div>
-    <div id="vidStatus" class="small" style="min-height:18px;color:var(--teal);font-weight:700"></div>
-    <div class="vid-stage" id="vidStage">
-      <canvas id="vidCanvas" width="1280" height="720"></canvas>
-      <div class="vid-controls">
-        <input type="range" id="vidScrub" class="vid-scrub" min="0" max="${Math.max(0, scenes.length - 1)}" step="0.01" value="${vidState.sceneIdx}">
-        <div class="row" style="gap:8px">
-          <button class="btn" id="vidPlay" type="button" style="padding:8px 16px;font-size:13px">▶ Play</button>
-          <button class="btn ghost" id="vidPrev" type="button" style="padding:8px 12px;font-size:13px">⏮</button>
-          <button class="btn ghost" id="vidNext" type="button" style="padding:8px 12px;font-size:13px">⏭</button>
-          <button class="btn ghost" id="vidFull" type="button" style="padding:8px 12px;font-size:13px" title="Fullscreen">⛶</button>
+      <div class="vid-stage"><canvas id="vidCanvas" width="1280" height="720"></canvas></div>
+      <div class="vid-bar">
+        <div class="row">
+          <button class="btn" id="vPlay" style="padding:9px 18px">▶ Play with Voice</button>
+          <button class="btn ghost" id="vPrev" style="padding:9px 13px">◀</button>
+          <button class="btn ghost" id="vNext" style="padding:9px 13px">▶</button>
         </div>
-        <div class="row" style="gap:8px">
-          <select id="vidVoice" style="width:auto;margin:0;padding:7px 10px;font-size:13px">${voiceOpts}</select>
-          <select id="vidSpeed" style="width:auto;margin:0;padding:7px 10px;font-size:13px">
+        <div class="row">
+          <select id="vVoice" style="width:auto;margin:0;padding:8px 12px;font-size:13px">
+            ${Object.entries(voices).map(([k, lbl]) => `<option value="neural:${esc(k)}" ${vidState.voiceMode === "neural" && vidState.voiceId === k ? "selected" : ""}>🎙 ${esc(lbl)}</option>`).join("")}
+            <option value="browser" ${vidState.voiceMode === "browser" ? "selected" : ""}>🔊 Browser Voice (Offline)</option>
+            <option value="mute" ${vidState.voiceMode === "mute" ? "selected" : ""}>🔇 Mute</option>
+          </select>
+          <select id="vSpeed" style="width:auto;margin:0;padding:8px 10px;font-size:13px">
             <option value="0.85" ${vidState.speed === 0.85 ? "selected" : ""}>0.85×</option>
-            <option value="1" ${vidState.speed === 1 ? "selected" : ""}>1.0×</option>
+            <option value="1" ${vidState.speed === 1 ? "selected" : ""}>1×</option>
             <option value="1.25" ${vidState.speed === 1.25 ? "selected" : ""}>1.25×</option>
           </select>
+          <button class="btn blue" id="vExport" style="padding:9px 15px;font-size:13px">⬇ Download Video</button>
         </div>
       </div>
-    </div>
-    <div class="vid-scenes">
-      ${scenes.map((sc, i) => `<button class="vid-scene-btn ${i === vidState.sceneIdx ? "on" : ""}" data-si="${i}" type="button">
-        <small>Scene ${i + 1} · ${esc(sc.layout)}</small>${esc(sc.heading)}</button>`).join("")}
+      <div id="vExportMsg" class="small" style="font-weight:700;color:var(--teal);min-height:18px"></div>
+      <div class="vid-scenes" id="vChips">
+        ${scenes.map((sc, i) => `<button class="vid-chip ${i === vidState.idx ? "on" : ""}" data-si="${i}">${i + 1}. ${esc(sc.heading.slice(0, 24))}</button>`).join("")}
+      </div>
+      <div class="vid-script" id="vScript"><b>Scene ${vidState.idx + 1} voiceover:</b> ${esc(scenes[vidState.idx]?.narration || "")}</div>
     </div>`;
 
   const canvas = $("#vidCanvas");
   const ctx = canvas.getContext("2d");
-  const scrub = $("#vidScrub");
-  const playBtn = $("#vidPlay");
-  const statusEl = $("#vidStatus");
 
-  const highlightSceneBtn = () => {
-    tb.querySelectorAll(".vid-scene-btn").forEach(b => b.classList.toggle("on", +b.dataset.si === vidState.sceneIdx));
+  const updateMeta = () => {
+    const sc = scenes[vidState.idx];
+    if ($("#vScript")) $("#vScript").innerHTML = `<b>Scene ${vidState.idx + 1} voiceover:</b> ${esc(sc?.narration || "")}`;
+    tb.querySelectorAll(".vid-chip").forEach((c, i) => c.classList.toggle("on", i === vidState.idx));
+    if ($("#vPlay")) $("#vPlay").textContent = vidState.playing ? "⏸ Pause" : "▶ Play with Voice";
   };
 
-  const redrawStatic = () => {
-    const sc = scenes[vidState.sceneIdx] || { duration: 6 };
-    const st = Math.min(1, vidState.sceneElapsed / Math.max(1, sc.duration || 6));
-    drawExplainerFrame(ctx, vidState.data, vidState.sceneIdx, st);
-    scrub.value = (vidState.sceneIdx + st).toFixed(2);
-    highlightSceneBtn();
-  };
-  redrawStatic();
+  renderVideoFrame(ctx, data, vidState.idx, 0.85);
 
-  async function startSceneNarration(idx) {
-    if (vidState.audioEl) { try { vidState.audioEl.pause(); } catch {} vidState.audioEl = null; }
-    stopSpeech();
+  const playScene = async idx => {
+    if (!vidState.playing) return;
+    if (idx >= scenes.length) {
+      stopVideoStudio();
+      vidState.idx = 0;
+      renderVideoFrame(ctx, data, 0, 1);
+      updateMeta();
+      return;
+    }
+    vidState.idx = idx;
+    updateMeta();
     const sc = scenes[idx];
-    if (!sc || !vidState.playing) return;
-    if (vidState.voice !== "browser") {
-      statusEl.textContent = `Loading neural voice for scene ${idx + 1}…`;
-      const blob = await fetchSceneAudioBlob(course.id, sc.narration, vidState.voice, vidState.speed);
-      if (!vidState.playing || vidState.sceneIdx !== idx) return;
-      if (blob) {
-        statusEl.textContent = "";
+    const baseMs = Math.max(4500, ((+sc.duration || 7) * 1000) / vidState.speed);
+    vidState.sceneDur = baseMs;
+    vidState.sceneStart = performance.now();
+    let advanced = false;
+    const goNext = () => {
+      if (advanced || !vidState.playing) return;
+      advanced = true;
+      playScene(idx + 1);
+    };
+
+    const tick = now => {
+      if (!vidState.playing) return;
+      const st = Math.min(1, (now - vidState.sceneStart) / Math.max(1000, vidState.sceneDur));
+      renderVideoFrame(ctx, data, idx, st);
+      if (st < 1) vidState.raf = requestAnimationFrame(tick);
+      else if (vidState.voiceMode === "mute") goNext();
+    };
+    if (vidState.raf) cancelAnimationFrame(vidState.raf);
+    vidState.raf = requestAnimationFrame(tick);
+
+    const narr = sc.narration || sc.caption || sc.heading;
+    if (vidState.voiceMode === "neural") {
+      try {
+        const blob = await fetchSceneAudioBlob(course.id, narr, vidState.voiceId);
+        if (!vidState.playing || vidState.idx !== idx) return;
         const url = URL.createObjectURL(blob);
         const audio = new Audio(url);
+        audio.playbackRate = vidState.speed;
         vidState.audioEl = audio;
         audio.onloadedmetadata = () => {
-          if (Number.isFinite(audio.duration) && audio.duration > 1.5) sc._actualDur = audio.duration + 0.5;
+          if (audio.duration && Number.isFinite(audio.duration)) {
+            vidState.sceneDur = Math.max(3500, (audio.duration * 1000) / vidState.speed);
+          }
         };
-        audio.onended = () => URL.revokeObjectURL(url);
-        audio.play().catch(() => {});
+        audio.onended = () => { URL.revokeObjectURL(url); goNext(); };
+        audio.onerror = () => { URL.revokeObjectURL(url); setTimeout(goNext, 2500); };
+        await audio.play();
         return;
+      } catch {
+        // Seamless fallback to browser speechSynthesis
       }
-      statusEl.textContent = "Using browser voiceover (neural voice unavailable).";
     }
-    if ("speechSynthesis" in window) {
-      const u = new SpeechSynthesisUtterance(sc.narration);
+    if (vidState.voiceMode !== "mute" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(narr);
       u.rate = vidState.speed;
+      u.onend = () => goNext();
+      u.onerror = () => setTimeout(goNext, 2500);
       window.speechSynthesis.speak(u);
     }
-  }
+  };
 
-  function stepFrame(ts) {
-    if (!vidState.playing) return;
-    if (!vidState.lastTs) vidState.lastTs = ts;
-    const dt = Math.min(0.15, (ts - vidState.lastTs) / 1000);
-    vidState.lastTs = ts;
-    const sc = scenes[vidState.sceneIdx];
-    const dur = sc._actualDur || ((sc.duration || 6) / vidState.speed);
-    vidState.sceneElapsed += dt;
-    const st = Math.min(1, vidState.sceneElapsed / Math.max(1.5, dur));
-    drawExplainerFrame(ctx, vidState.data, vidState.sceneIdx, st);
-    scrub.value = (vidState.sceneIdx + st).toFixed(2);
-
-    if (vidState.sceneElapsed >= dur) {
-      if (vidState.sceneIdx + 1 < scenes.length) {
-        vidState.sceneIdx++;
-        vidState.sceneElapsed = 0;
-        highlightSceneBtn();
-        startSceneNarration(vidState.sceneIdx);
-      } else {
-        stopVideoPlayer();
-        playBtn.textContent = "↻ Replay";
-        vidState.sceneIdx = 0;
-        vidState.sceneElapsed = 0;
-        return;
-      }
-    }
-    vidState.raf = requestAnimationFrame(stepFrame);
-  }
-
-  function startPlayback() {
-    if (vidState.exporting) return;
-    vidState.playing = true;
-    vidState.lastTs = 0;
-    playBtn.textContent = "⏸ Pause";
-    startSceneNarration(vidState.sceneIdx);
-    vidState.raf = requestAnimationFrame(stepFrame);
-  }
-
-  playBtn.onclick = () => {
+  $("#vPlay").onclick = () => {
     if (vidState.playing) {
-      stopVideoPlayer();
-      playBtn.textContent = "▶ Play";
+      stopVideoStudio();
+      updateMeta();
     } else {
-      startPlayback();
+      vidState.playing = true;
+      playScene(vidState.idx);
     }
   };
-  $("#vidPrev").onclick = () => {
-    vidState.sceneIdx = Math.max(0, vidState.sceneIdx - 1);
-    vidState.sceneElapsed = 0;
-    redrawStatic();
-    if (vidState.playing) startSceneNarration(vidState.sceneIdx);
+  $("#vPrev").onclick = () => {
+    const was = vidState.playing; stopVideoStudio();
+    vidState.idx = Math.max(0, vidState.idx - 1);
+    renderVideoFrame(ctx, data, vidState.idx, 0.9); updateMeta();
+    if (was) { vidState.playing = true; playScene(vidState.idx); }
   };
-  $("#vidNext").onclick = () => {
-    vidState.sceneIdx = Math.min(scenes.length - 1, vidState.sceneIdx + 1);
-    vidState.sceneElapsed = 0;
-    redrawStatic();
-    if (vidState.playing) startSceneNarration(vidState.sceneIdx);
+  $("#vNext").onclick = () => {
+    const was = vidState.playing; stopVideoStudio();
+    vidState.idx = Math.min(scenes.length - 1, vidState.idx + 1);
+    renderVideoFrame(ctx, data, vidState.idx, 0.9); updateMeta();
+    if (was) { vidState.playing = true; playScene(vidState.idx); }
   };
-  $("#vidFull").onclick = () => {
-    const stg = $("#vidStage");
-    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-    else stg.requestFullscreen?.().catch(() => {});
-  };
-  scrub.oninput = () => {
-    const v = parseFloat(scrub.value);
-    const ni = Math.min(scenes.length - 1, Math.floor(v));
-    const frac = v - ni;
-    const sc = scenes[ni] || { duration: 6 };
-    const changed = ni !== vidState.sceneIdx;
-    vidState.sceneIdx = ni;
-    vidState.sceneElapsed = frac * (sc._actualDur || (sc.duration || 6));
-    redrawStatic();
-    if (changed && vidState.playing) startSceneNarration(ni);
-  };
-  tb.querySelectorAll(".vid-scene-btn").forEach(b => b.onclick = () => {
-    vidState.sceneIdx = +b.dataset.si;
-    vidState.sceneElapsed = 0;
-    redrawStatic();
-    if (vidState.playing) startSceneNarration(vidState.sceneIdx);
+  tb.querySelectorAll(".vid-chip").forEach(c => c.onclick = () => {
+    const was = vidState.playing; stopVideoStudio();
+    vidState.idx = +c.dataset.si;
+    renderVideoFrame(ctx, data, vidState.idx, 0.9); updateMeta();
+    if (was) { vidState.playing = true; playScene(vidState.idx); }
   });
-  $("#vidVoice").onchange = e => {
-    vidState.voice = e.target.value;
-    localStorage.setItem("learnit_vid_voice", vidState.voice);
-    if (vidState.playing) startSceneNarration(vidState.sceneIdx);
+  $("#vVoice").onchange = e => {
+    const val = e.target.value;
+    if (val.startsWith("neural:")) { vidState.voiceMode = "neural"; vidState.voiceId = val.slice(7); }
+    else vidState.voiceMode = val;
   };
-  $("#vidSpeed").onchange = e => {
-    vidState.speed = parseFloat(e.target.value) || 1.0;
-    if (vidState.playing) startSceneNarration(vidState.sceneIdx);
-  };
-  $("#vidRegen").onclick = async e => {
-    stopVideoPlayer();
+  $("#vSpeed").onchange = e => { vidState.speed = +e.target.value || 1; };
+  $("#regenVid").onclick = async e => {
+    stopVideoStudio();
     e.target.disabled = true; e.target.innerHTML = '<span class="spin"></span>Regenerating…';
     try {
-      const res = await post(`/courses/${course.id}/video`, { force: true });
-      vidState.data = res; vidState.sceneIdx = 0; vidState.sceneElapsed = 0; vidState.audioCache.clear();
-      cacheSet("video_" + course.id, res);
+      const d = await post(`/courses/${course.id}/video`, { force: true });
+      vidState.data = d; vidState.idx = 0; vidState.audioCache = {};
+      cacheSet("video_" + course.id, d);
       renderVideoTab();
-    } catch (err) {
-      if (err.upgrade_required) openProModal(err.message); else alert(err.message);
-      renderVideoTab();
-    }
+    } catch (err) { alert(err.message); renderVideoTab(); }
   };
 
-  // Download Narrated .webm Video via Canvas captureStream + AudioContext + MediaRecorder
-  $("#vidExport").onclick = async e => {
-    if (vidState.exporting) return;
-    if (typeof MediaRecorder === "undefined" || !canvas.captureStream) {
-      return alert("Video export requires a modern desktop or Android browser (Chrome/Edge/Firefox).");
-    }
-    stopVideoPlayer();
-    vidState.exporting = true;
+  // Download full narrated 720p .webm video (Canvas + Web Audio neural voice mix)
+  $("#vExport").onclick = async e => {
+    if (typeof MediaRecorder === "undefined") return alert("Video export is not supported in this browser. Try Chrome or Edge.");
+    stopVideoStudio();
+    vidState.recording = true;
     const btn = e.target;
+    const msg = $("#vExportMsg");
     btn.disabled = true;
-    btn.innerHTML = '<span class="spin"></span>Preparing voiceover…';
-    try {
-      const exportVoice = vidState.voice === "browser" ? "en-US-AriaNeural" : vidState.voice;
-      const AC = window.AudioContext || window.webkitAudioContext;
-      const ac = AC ? new AC() : null;
-      const dest = ac ? ac.createMediaStreamDestination() : null;
+    btn.innerHTML = '<span class="spin"></span>Preparing voice…';
 
-      // 1. Pre-fetch & decode neural TTS audio for each scene
-      const decodedBuffers = [];
-      for (let i = 0; i < scenes.length; i++) {
-        statusEl.textContent = `Synthesizing voiceover (${i + 1}/${scenes.length})…`;
-        const blob = await fetchSceneAudioBlob(course.id, scenes[i].narration, exportVoice, vidState.speed);
-        let abuf = null;
-        if (blob && ac) {
-          try { abuf = await ac.decodeAudioData(await blob.arrayBuffer()); } catch {}
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      const actx = new AC();
+      const dest = actx.createMediaStreamDestination();
+      const buffers = [];
+      let hasVoice = false;
+
+      if (vidState.voiceMode !== "mute") {
+        for (let i = 0; i < scenes.length; i++) {
+          if (!vidState.recording) throw new Error("Export cancelled");
+          msg.textContent = `Synthesizing voiceover (${i + 1}/${scenes.length})…`;
+          try {
+            const blob = await fetchSceneAudioBlob(course.id, scenes[i].narration || scenes[i].caption, vidState.voiceId);
+            const ab = await blob.arrayBuffer();
+            buffers.push(await actx.decodeAudioData(ab.slice(0)));
+            hasVoice = true;
+          } catch {
+            buffers.push(null);
+          }
         }
-        decodedBuffers.push(abuf);
       }
 
-      // 2. Mix canvas video stream + neural audio stream into MediaRecorder
-      const vStream = canvas.captureStream(24);
-      const tracks = [...vStream.getVideoTracks()];
-      if (dest && decodedBuffers.some(Boolean)) tracks.push(...dest.stream.getAudioTracks());
-      const mixed = new MediaStream(tracks);
-      const mime = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"]
-        .find(m => MediaRecorder.isTypeSupported(m)) || "";
-      const rec = new MediaRecorder(mixed, mime ? { mimeType: mime, videoBitsPerSecond: 2_800_000 } : undefined);
+      const canvasStream = canvas.captureStream(24);
+      const tracks = [...canvasStream.getVideoTracks(), ...(hasVoice ? dest.stream.getAudioTracks() : [])];
+      const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9,opus")
+        ? "video/webm;codecs=vp9,opus"
+        : MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus")
+          ? "video/webm;codecs=vp8,opus"
+          : "video/webm";
+      const recorder = new MediaRecorder(new MediaStream(tracks), { mimeType: mime, videoBitsPerSecond: 2_800_000 });
       const chunks = [];
-      rec.ondataavailable = ev => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
-      const donePromise = new Promise(res => { rec.onstop = res; });
+      recorder.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+      const donePromise = new Promise(res => { recorder.onstop = res; });
 
-      rec.start(250);
-      btn.innerHTML = '<span class="spin"></span>Recording video…';
+      btn.innerHTML = '<span class="spin"></span>Recording HD video…';
+      recorder.start(250);
 
       for (let i = 0; i < scenes.length; i++) {
-        statusEl.textContent = `Recording scene ${i + 1}/${scenes.length} with voiceover…`;
-        const abuf = decodedBuffers[i];
-        const durMs = Math.max(3500, abuf ? (abuf.duration * 1000 + 450) : ((scenes[i].duration || 5.5) * 1000 / vidState.speed));
-        if (abuf && ac && dest) {
-          if (ac.state === "suspended") await ac.resume();
-          const srcNode = ac.createBufferSource();
-          srcNode.buffer = abuf;
-          srcNode.connect(dest);
-          srcNode.start();
+        if (!vidState.recording) break;
+        vidState.idx = i;
+        updateMeta();
+        msg.textContent = `Recording scene ${i + 1} / ${scenes.length}${hasVoice ? " (with voiceover)" : ""}…`;
+        const buf = buffers[i];
+        const durMs = buf ? Math.max(3000, (buf.duration * 1000) / vidState.speed + 450) : Math.max(4000, ((+scenes[i].duration || 6) * 1000) / vidState.speed);
+        if (buf) {
+          const src = actx.createBufferSource();
+          src.buffer = buf;
+          src.playbackRate.value = vidState.speed;
+          src.connect(dest);
+          src.start();
         }
         const t0 = performance.now();
-        await new Promise(resolve => {
-          function tick(now) {
+        await new Promise(res => {
+          const step = now => {
             const st = Math.min(1, (now - t0) / durMs);
-            drawExplainerFrame(ctx, vidState.data, i, st);
-            if (now - t0 < durMs) requestAnimationFrame(tick);
-            else resolve();
-          }
-          requestAnimationFrame(tick);
+            renderVideoFrame(ctx, data, i, st);
+            if (st < 1 && vidState.recording) requestAnimationFrame(step);
+            else res();
+          };
+          requestAnimationFrame(step);
         });
       }
 
-      rec.stop();
+      recorder.stop();
       await donePromise;
-      if (ac) ac.close().catch(() => {});
+      await actx.close().catch(() => {});
 
-      const outBlob = new Blob(chunks, { type: mime || "video/webm" });
-      const dlUrl = URL.createObjectURL(outBlob);
+      const outBlob = new Blob(chunks, { type: "video/webm" });
       const a = document.createElement("a");
-      a.href = dlUrl;
-      a.download = `${(course.outline.title || "learnit-explainer").toLowerCase().replace(/[^a-z0-9]+/g, "-")}.webm`;
+      a.href = URL.createObjectURL(outBlob);
+      a.download = (data.title || "learnit-explainer").toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 48) + "-explainer.webm";
       a.click();
-      setTimeout(() => URL.revokeObjectURL(dlUrl), 15000);
-      statusEl.textContent = "Video downloaded! (.webm with synced voiceover)";
-      redrawStatic();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      msg.textContent = hasVoice
+        ? "✓ Downloaded 720p HD explainer video with neural voiceover!"
+        : "✓ Downloaded 720p HD explainer video (silent — neural voice unavailable).";
     } catch (err) {
-      statusEl.textContent = "";
-      alert("Export failed: " + err.message);
+      msg.textContent = err.message;
     } finally {
-      vidState.exporting = false;
+      vidState.recording = false;
       btn.disabled = false;
-      btn.textContent = "⬇ Download Video (.webm)";
+      btn.textContent = "⬇ Download Video";
     }
   };
 }
@@ -1578,9 +1555,9 @@ function runSession(s) {
     } else if (ex.type === "tf") {
       body += `<button class="opt" data-i="true">True</button><button class="opt" data-i="false">False</button>`;
     } else if (ex.type === "fill") {
-      body += `<input type="text" class="fill" id="fillIn" autocomplete="off" placeholder="Type your answer">`;
+      body += `<input class="fill" id="fillIn" autocomplete="off" placeholder="Type your answer">`;
     } else if (ex.type === "num") {
-      body += `<div class="row"><input type="text" class="fill" id="numIn" inputmode="decimal" autocomplete="off" placeholder="Your answer" style="flex:1">${ex.unit ? `<b>${esc(ex.unit)}</b>` : ""}</div>`;
+      body += `<div class="row"><input class="fill" id="numIn" inputmode="decimal" autocomplete="off" placeholder="Your answer" style="flex:1">${ex.unit ? `<b>${esc(ex.unit)}</b>` : ""}</div>`;
     } else if (ex.type === "order") {
       body += `<div class="ans" id="ans"></div><div class="bank" id="bank"></div>`;
     } else if (ex.type === "match") {
@@ -1611,9 +1588,7 @@ function runSession(s) {
     } else if (ex.type === "fill" || ex.type === "num") {
       const inp = $(ex.type === "fill" ? "#fillIn" : "#numIn"); inp.focus();
       inp.oninput = () => setReady(inp.value.trim());
-      inp.addEventListener("keydown", e => {
-        if (e.key === "Enter" && !check.disabled) { e.preventDefault(); check.click(); }
-      });
+      inp.onkeydown = e => e.key === "Enter" && !check.disabled && check.click();
       getPayload = () => { inp.disabled = true; return inp.value.trim(); };
     } else if (ex.type === "order") {
       const placed = [], bank = [...(ex.items || [])];
@@ -1685,8 +1660,6 @@ function runSession(s) {
         locked = false;
         check.disabled = false;
         check.textContent = "Check";
-        const inp = $("#fillIn") || $("#numIn");
-        if (inp) { inp.disabled = false; inp.focus(); }
         alert(err.message);
         return;
       }

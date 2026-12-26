@@ -34,7 +34,7 @@ from google.genai import types
 import requests
 from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
-from flask import Flask, Response, g, jsonify, request, send_from_directory
+from flask import Flask, Response, g, has_request_context, jsonify, request, send_from_directory
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -243,7 +243,8 @@ def _get_pg_pool():
                 _pg_pool = ConnectionPool(
                     DATABASE_URL,
                     min_size=1,
-                    max_size=8,
+                    max_size=12,
+                    timeout=15,
                     kwargs=kw,
                     check=ConnectionPool.check_connection,
                     open=True,
@@ -278,7 +279,7 @@ def get_db():
     conn = getattr(_db_local, "conn", None)
     if IS_PG:
         if conn is None or getattr(conn, "closed", True):
-            pool = _get_pg_pool()
+            pool = _get_pg_pool() if has_request_context() else None
             if pool is not None:
                 conn = pool.getconn()
                 _db_local.conn = conn
@@ -308,12 +309,34 @@ def get_db():
 
 
 def q(sql, args=(), one=False, commit=False, returning_id=False):
+    stmt = _sql(sql)
+    if returning_id and IS_PG:
+        stmt = stmt.rstrip().rstrip(";") + " RETURNING id"
+
+    if IS_PG:
+        pool = _get_pg_pool()
+        if pool is not None:
+            for attempt in range(2):
+                try:
+                    with pool.connection() as conn:
+                        cur = conn.execute(stmt, args)
+                        if returning_id:
+                            rid = cur.fetchone()["id"]
+                            conn.commit()
+                            return rid
+                        if commit:
+                            conn.commit()
+                            return None
+                        rows = cur.fetchall()
+                        return (rows[0] if rows else None) if one else rows
+                except (psycopg.OperationalError, psycopg.InterfaceError):
+                    if attempt == 0:
+                        continue
+                    raise
+
     for attempt in range(2):
         conn = get_db()
         try:
-            stmt = _sql(sql)
-            if returning_id and IS_PG:
-                stmt = stmt.rstrip().rstrip(";") + " RETURNING id"
             cur = conn.execute(stmt, args)
             if returning_id:
                 rid = cur.fetchone()["id"] if IS_PG else cur.lastrowid
